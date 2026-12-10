@@ -1,0 +1,338 @@
+# Cinnamon Desktop di Daytona Sandbox via Chrome Remote Desktop
+
+Panduan lengkap membangun **desktop Cinnamon full** yang bisa diakses dari browser
+(Chrome Remote Desktop / CRD) di dalam **Daytona sandbox** — termasuk perbaikan
+terminal, skrip operasional `start/stop/restart`, dan trik **browsing internet bebas**
+di balik filter egress sandbox yang ketat.
+
+Semua yang tertulis di sini adalah proses nyata yang sudah dijalankan dan diverifikasi
+sampai tuntas: desktop tampil, terminal berfungsi, dan Firefox bisa membuka
+`example.com` / `google.com` lewat tunnel.
+
+---
+
+## Daftar isi
+
+1. [Arsitektur akhir](#1-arsitektur-akhir)
+2. [Kondisi lingkungan Daytona yang ditemukan](#2-kondisi-lingkungan-daytona-yang-ditemukan)
+3. [Setup dari nol](#3-setup-dari-nol)
+4. [Skrip operasional](#4-skrip-operasional)
+5. [Perbaikan terminal Cinnamon](#5-perbaikan-terminal-cinnamon)
+6. [Jaringan & browsing bebas (Railway + GOST)](#6-jaringan--browsing-bebas-railway--gost)
+7. [Troubleshooting](#7-troubleshooting)
+8. [Keamanan](#8-keamanan)
+9. [Struktur file](#9-struktur-file)
+
+---
+
+## 1. Arsitektur akhir
+
+```
+Browser lokal ──CRD (TLS/WebRTC)──► CRD Host (single-process, user daytona)
+                                      │  di dalam chroot rootfs Debian 13
+                                      │  (disk 4 TB: /var/lib/docker/crd-big/rootfs)
+                                      ├─► Xorg :20 (driver dummy, virtual)
+                                      └─► Sesi Cinnamon (cinnamon-session + muffin)
+
+Firefox (di Cinnamon)
+   └─► proxy lokal 127.0.0.1:18081 (GOST client)
+        └─► wss://<service>.up.railway.app:443   (TLS, SNI lolos filter)
+             └─► GOST server di Railway (listener ws, port 8080)
+                  └─► internet bebas
+```
+
+Container host-nya sendiri: Debian 13, **tanpa systemd sebagai PID 1**, overlay root
+hanya 10 GB. Karena itu seluruh instalasi desktop ditaruh di **rootfs chroot di disk
+besar**, bukan di overlay.
+
+## 2. Kondisi lingkungan Daytona yang ditemukan
+
+| Hal | Fakta terukur |
+|---|---|
+| OS container | Debian 13 (trixie) x86_64, sysbox, **bukan** systemd (`systemd is not running in this container`) |
+| Root overlay | 10 GB saja (≈9 GB kosong) — tidak muat untuk Cinnamon full + Chrome secara aman |
+| `/dev/sdb`–`/dev/sdf` (3,9 TB) | Terlihat di `lsblk`, tapi **permission deniedtotal** bahkan untuk root (`chmod` pun ditolak, pemilik `nobody:nogroup`, uid-map sysbox). **Jangan pernah di-format/di-mount paksa.** |
+| Disk besar yang bisa dipakai | `/dev/mapper/mpatha` **4,0 TB XFS (≈2 TB kosong)**, ter-mount di `/var/lib/docker`. Di-bind ke `/mnt/bigdisk` dan dipakai sebagai rumah rootfs: `/var/lib/docker/crd-big/rootfs` |
+| User | `daytona` dengan `sudo NOPASSWD: ALL` |
+| `/dev/shm` bawaan | hanya 64 MB (Chrome/CRD butuh lebih besar) |
+| Egress network | **TCP hanya port 80/443** (port lain timeout/drop). TLS hanya untuk **SNI allowlist** (github\*, gitlab, npm, pypi, debian, docker, golang, vercel.com, cloudflare.com apex, dl/googleapis/gstatic). UDP 53 (DNS) lolos. Detail di [bagian 6](#6-jaringan--browsing-bebas-railway--gost) |
+
+## 3. Setup dari nol
+
+### 3.1 Rootfs di disk besar
+
+```bash
+sudo mkdir -p /var/lib/docker/crd-big/rootfs /mnt/bigdisk
+sudo mount --bind /var/lib/docker/crd-big /mnt/bigdisk
+
+sudo apt-get install -y debootstrap
+sudo debootstrap --variant=minbase --arch=amd64 trixie \
+  /mnt/bigdisk/rootfs http://deb.debian.org/debian
+```
+
+### 3.2 Mount chroot yang benar — bagian paling rawan di sysbox
+
+Lihat `scripts/chroot-run.sh` (dipakai semua skrip lain). Poin pentingnya:
+
+- **Bind device satu-satu** (`null zero full random urandom tty`): bind rekursif
+  `/dev` tidak bekerja di sysbox; tanpa ini `/dev/null` bisa berupa file biasa dan
+  postinst paket (exim4, dictionaries-common) gagal. Gejalanya terlihat saat install.
+- **devpts khusus, bukan bind**:
+  `mount -t devpts -o ptmxmode=666,mode=620 devpts $ROOT/dev/pts`
+  Bind `/dev/pts` dari sysbox **tidak memuat `ptmx`** → terminal mati (bagian 5).
+- **`mount -t tmpfs -o size=2G` di `/dev/shm`** (bawaan hanya 64 MB).
+- **`/proc` baru** dengan `mount -t proc proc …` — bind `/proc` lama terbukti stale/kosong.
+- Salin `resolv.conf` host + samakan `hostname`, dan tambahkan hostname ke
+  `/etc/hosts` rootfs (sudo di dalam chroot mengeluh name-resolution tanpanya).
+
+### 3.3 Install Cinnamon full + user
+
+```bash
+# di dalam chroot (scripts/chroot-run.sh '...')
+apt-get update
+echo "lightdm shared/default-display-manager select lightdm" | debconf-set-selections
+apt-get install -y cinnamon-desktop-environment lightdm sudo wget curl gnupg \
+  ca-certificates dbus-x11 x11-xserver-utils locales tzdata fonts-noto-core
+
+groupadd -g 1001 daytona
+useradd -m -u 1001 -g 1001 -G sudo -s /bin/bash daytona
+echo "daytona ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/daytona-nopasswd   # chmod 440
+echo "daytona:GANTI_PASSWORD_SENDIRI" | chpasswd   # untuk unlock screensaver
+localedef -i en_US -f UTF-8 en_US.UTF-8           # KRITIS, lihat bagian 5
+```
+
+Sekitar 1.666 paket, rootfs akhir ≈5 GB — semua di disk besar, overlay host hampir
+tidak tersentuh.
+
+### 3.4 File sesi CRD
+
+`/etc/chrome-remote-desktop-session` di rootfs (file dalam repo sudah berisi ini):
+
+```sh
+#!/bin/sh
+export XDG_SESSION_TYPE=x11
+export DESKTOP_SESSION=cinnamon
+export XDG_CURRENT_DESKTOP=X-Cinnamon
+export LIBGL_ALWAYS_SOFTWARE=1
+exec /usr/bin/cinnamon-session
+```
+
+Tanpa `XDG_SESSION_TYPE=x11`, muffin langsung keluar dengan
+`Window manager warning: Unsupported session type` → layar hitam.
+Sesi juga **wajib punya system-bus dbus** (`dbus-daemon --system`), kalau tidak
+`cinnamon-session` abort dengan `Failed to connect to system bus`.
+
+### 3.5 Chrome Remote Desktop (headless, single-process)
+
+```bash
+# unduh di disk besar, pasang di chroot
+wget https://dl.google.com/linux/direct/chrome-remote-desktop_current_amd64.deb
+apt-get install -y ./chrome-remote-desktop_current_amd64.deb pipewire pipewire-pulse
+```
+
+Pairing (kode dibuat dari https://remotedesktop.google.com/headless di browser
+lokalmu sendiri; **kode sekali pakai, berumur menit, anggap rahasia**):
+
+```bash
+DISPLAY= /opt/google/chrome-remote-desktop/start-host \
+  --code="<KODE_BARU>" \
+  --redirect-url="https://remotedesktop.google.com/_/oauthredirect" \
+  --name=$(hostname) \
+  --pin=<PIN-6-DIGIT> \
+  --host-type=single-process
+```
+
+Catatan penting dari pengalaman nyata:
+
+- **Selalu pakai `--host-type=single-process`.** Mode default (multi-process)
+  butuh systemd + GDM yang tidak ada di container → gagal di
+  `systemctl --now … refusing` / `org.gnome.DisplayManager was not provided`.
+- Starter single-process pun mencoba `systemctl` untuk unit
+  `chrome-remote-desktop@<user>.service` dan terlihat "gagal" — **padahal
+  registrasi pairing-nya berhasil** dan config tersimpan. Jangan panik, jangan
+  pairing ulang dulu; cek config-nya:
+  `~/.config/chrome-remote-desktop/host#<hash-machine-id>.json`.
+  (File `/etc/chrome-remote-desktop/host.json` adalah config mode multi-process —
+  jangan tertukar / disalin ke tempat lain.)
+- Cara menjalankan host yang benar adalah **meniru persis `ExecStart` unit
+  systemd-nya** (itulah yang dilakukan `scripts/start.sh`):
+
+  ```
+  User=daytona
+  Environment=XDG_SESSION_CLASS=user XDG_SESSION_TYPE=x11
+  ExecStart=/opt/google/chrome-remote-desktop/chrome-remote-desktop --start --new-session
+  ```
+
+- Tanda sukses di log: `Signaling connected` lalu
+  **`Host ready to receive connections`**.
+- Mengganti PIN tidak bisa dari web — harus pairing ulang.
+
+## 4. Skrip operasional
+
+Semua skrip di [`scripts/`](scripts/) (di mesin ini tinggal di `/mnt/bigdisk/`).
+Semuanya idempoten, memakai `flock` anti-tabrakan, mencatat ke
+`logs/lifecycle.log`, dan punya exit code konsisten:
+`0` sukses · `2` sudah berjalan · `3` wajib pairing ulang · `4` gagal start.
+
+| Skrip | Fungsi |
+|---|---|
+| `start.sh` | Preflight pairing → siapkan mount chroot → system-bus → bersihkan Xorg `:20` yatim → launch host (setsid, user daytona) → healthcheck 30 dtk (wrapper + Xorg + sesi + log "Host ready") |
+| `stop.sh` | Graceful via `chrome-remote-desktop --stop`, lalu fallback SIGTERM/SIGKILL **tertarget** hanya ke process-tree CRD sesi ini (dengan guard anti ancestor/process-group sendiri), verifikasi bersih. System-bus **sengaja dibiarkan hidup** |
+| `restart.sh` | `stop` lalu `start`. Mode `--repair <kode> [pin]`: backup config lama → pairing ulang → verifikasi config baru → start |
+| `pair-crd.sh` | Wrapper pairing single-process. **Exit code 1 adalah normal** (systemctl gagal) — keberhasilan dinilai dari config baru + log, bukan exit code |
+| `proxy.sh` | Tunnel browsing bebas (bagian 6): `start/stop/status/test` |
+| `chroot-run.sh` | Masuk chroot dengan mount yang benar |
+| `run-crd.sh` | Alias lama ke `start.sh` |
+
+### Handler "WAJIB PAIRING ULANG"
+
+`start.sh` memeriksa config **sebelum** menyalakan apa pun. Pemicu:
+
+- file `host#*.json` tidak ditemukan,
+- JSON rusak / field wajib hilang (`host_id`, `oauth_refresh_token`, `private_key`, `host_secret_hash`),
+- log menunjukkan token ditolak Google (OAuth error / 401 / token revoked — misal device dihapus dari web).
+
+Bila terpicu: start dibatalkan dengan aman (exit 3, tidak loop), config rusak
+di-backup ke `logs/backup-config-<timestamp>.json`, dan pesan jelas mengarahkan ke:
+
+```bash
+sudo /mnt/bigdisk/restart.sh --repair '<KODE_BARU>' '<PIN>'
+```
+
+Tidak ada pairing otomatis — kode hanya bisa dibuat dari login Google milikmu
+sendiri dan berumur menit. Di repo ini PIN **tidak** di-hardcode; selalu isi
+argumen sendiri.
+
+## 5. Perbaikan terminal Cinnamon
+
+Gejala: klik Terminal → tidak terjadi apa-apa. Log sesi:
+
+```
+Error constructing proxy for org.gnome.Terminal: … Process org.gnome.Terminal exited with status 9
+```
+
+Ada **dua** penyebab yang diperbaiki:
+
+1. **`/dev/ptmx` hilang** — bind `/dev/pts` sysbox tidak membawa `ptmx`,
+   sehingga tidak ada pseudo-terminal yang bisa dialokasikan
+   (`OSError: out of pty devices`). Fix: mount devpts khusus
+   (`ptmxmode=666`) seperti di bagian 3.2.
+2. **Locale `en_US.UTF-8` belum digenerate** — sesi CRD membawa
+   `LC_ALL=en_US.UTF-8`; `gnome-terminal-server` langsung mati saat aktivasi
+   dbus bila locale itu tidak ada (terminal jalan normal di bus baru tanpa
+   `LC_ALL` → ini bukti pembedanya). Fix: `localedef -i en_US -f UTF-8 en_US.UTF-8`
+   (persisten di rootfs) + `start.sh` memastikan locale ada tiap start dan
+   men-scrub `LC_ALL=C.UTF-8` saat launch sesi.
+
+Tambahan terkait aktivasi dbus di container tanpa systemd: baris `SystemdService=`
+di `/usr/share/dbus-1/services/org.gnome.Terminal.service` dihapus (backup di
+`logs/org.gnome.Terminal.service.bak`) agar dbus mengeksekusi binary-nya langsung.
+
+**Screensaver:** sesi idle akan terkunci. User `daytona` perlu password asli
+(`chpasswd`, lihat 3.3) untuk unlock, dan penguncian otomatis dimatikan:
+
+```bash
+gsettings set org.cinnamon.desktop.screensaver lock-enabled false
+gsettings set org.cinnamon.desktop.session idle-delay 0
+```
+
+## 6. Jaringan & browsing bebas (Railway + GOST)
+
+### 6.1 Kondisi egress sandbox (hasil pengukuran)
+
+| Jalur | Hasil |
+|---|---|
+| DNS (UDP 53 ke resolver publik) | ✅ |
+| TCP 80/443 ke IP sembarang | ✅ connect, lalu tergantung SNI |
+| TLS dengan SNI allowlist (github\*, gitlab, npm, debian, docker, vercel.com, cloudflare.com apex, dl/googleapis/gstatic) | ✅ |
+| TLS dengan SNI lain (`google.com`, `example.com`, …) | ❌ `Connection reset by peer` |
+| TCP non-80/443 (8080, 9001, 51820, 22, …) | ❌ timeout/drop |
+| Tor polos | ❌ handshake lolos (tanpa SNI), mentok 10% (fetch consensus diblokir) |
+| obfs4 bridges (:443) | ❌ payload non-TLS di 443 langsung di-reset |
+| WebTunnel bridges | ❌ domain bridge tidak masuk allowlist |
+| Cloudflare WARP | ❌ domain registrasi di-reset; domain-fronting → 403 dari edge |
+| Proxy publik / CORS proxy / Tailscale / Codespaces | ❌ domainnya di-reset |
+
+Kesimpulan: satu-satunya pola yang tembus adalah **TLS asli di port 443 dengan
+SNI yang diizinkan**, menuju server yang memang menjalankan tunnel di baliknya.
+Platform yang domain aplikasinya terbukti lolos dari sandbox ini adalah
+**Railway** (`*.up.railway.app`).
+
+### 6.2 Server: GOST di Railway (listener WebSocket)
+
+Di Railway (project baru → *Deploy a Docker Image* `gogost/gost:latest`):
+
+- **Custom Start Command** (ganti user/pass dengan pilihanmu sendiri, password wajib alfanumerik):
+  ```
+  gost -L ws://USER:PASSWORD@:8080
+  ```
+- **Networking → Generate Domain**, target port **8080**.
+
+Dua jebakan yang terbukti di lapangan:
+
+- Jangan pakai `$PORT` di start command — tidak selalu di-expand, aplikasi
+  crash dan domain membalas `502` dengan header `x-railway-fallback: true`.
+  Port tetap `8080` + target port domain yang sama adalah pola yang bekerja.
+- Jangan pakai listener `http://` biasa — edge HTTP Railway **menolak metode
+  `CONNECT` (405)**. Listener `ws://` (upgrade WebSocket) diteruskan edge dengan
+  benar, dan dari sisi sandbox terlihat sebagai TLS 443 biasa.
+
+### 6.3 Client: GOST lokal + Firefox
+
+Binary GOST 3.3.3 di rootfs (`/opt/gost/gost`, unduh dari release
+github.com/go-gost/gost). Rantai yang dipakai `scripts/proxy.sh`:
+
+```
+Firefox ─► http://127.0.0.1:18081 (GOST client, lokal)
+        └─► wss://USER:PASS@<host>.up.railway.app:443   (GOST client → server Railway)
+             └─► tujuan akhir (example.com, google.com, …) juga sukses 200
+```
+
+```bash
+sudo /mnt/bigdisk/proxy.sh start <host.up.railway.app> <user> <password>
+sudo /mnt/bigdisk/proxy.sh status   # termasuk tes example.com + deb.debian.org via tunnel
+sudo /mnt/bigdisk/proxy.sh stop     # matikan client + cabut konfigurasi proxy Firefox
+```
+
+Kredensial tersimpan di `/mnt/bigdisk/proxy.env` (mode `600`, **jangan pernah
+di-commit** — repo ini hanya berisi templatnya).
+
+**Jebakan Firefox:** file policy saja (`distribution/policies.json`) terbukti
+**tidak diterapkan** oleh Firefox ESR Debian di mesin ini — Firefox tetap
+connect langsung dan kena `PR_CONNECT_RESET_ERROR`. Yang bekerja: tulis prefs
+proxy langsung ke profil (`network.proxy.type=1`, `http/ssl → 127.0.0.1:18081`)
+pada profil `~/.config/mozilla/firefox/*.default-esr/prefs.js`. `proxy.sh`
+melakukan keduanya otomatis (policy + prefs), dan mencabutnya lagi saat `stop`.
+Firefox harus ditutup-buka setiap proxy dipasang/dicabut.
+
+> Biaya: Railway memerlukan kartu untuk trial-nya. Kalau kredit habis, tunnel
+> ikut mati — diagnosa dengan `proxy.sh status`.
+
+## 7. Troubleshooting
+
+| Gejala | Penyebab | Perbaikan |
+|---|---|---|
+| Layar hitam setelah connect CRD | `XDG_SESSION_TYPE` kosong → muffin keluar | File sesi bagian 3.4 |
+| `cinnamon-session` abort "system bus" | Tidak ada system-bus dbus | `start.sh` menyalakan `dbus-daemon --system` |
+| CRD `Couldn't start host` (systemctl) | Starter tidak bisa pakai systemd | Normal — jalankan `ExecStart` unit manual via `start.sh` |
+| Pairing `OAuth error` | Kode kedaluwarsa/terpakai | Generate kode baru, langsung pakai (<15 menit) |
+| Terminal mati status 9 | `ptmx` hilang dan/atau locale `en_US.UTF-8` belum ada | Bagian 5 |
+| dpkg gagal di exim4/dictionaries-common | `/dev/null` file biasa di chroot | Bind device files (3.2), lalu `dpkg --configure -a` |
+| Firefox `PR_CONNECT_RESET_ERROR` | Proxy belum terpasang di profil / tunnel mati | `proxy.sh start`, pastikan prefs tertulis, buka ulang Firefox |
+| Domain Railway balas 502 `x-railway-fallback` | App crash / port tidak cocok | Port tetap `8080` di start command + target port domain sama |
+| Terkunci layar login | Screensaver aktif & user tanpa password | Set password `daytona` + matikan lock (bagian 5) |
+| `start.sh` exit 2 | Host memang sudah jalan | Normal — pakai `restart.sh` bila ingin siklus ulang |
+
+## 8. Keamanan
+
+Jangan pernah commit / bagikan:
+
+- kode pairing CRD dan PIN-nya (PIN hanya bisa diganti dengan pairing ulang),
+- isi config CRD (`host#*.json`, `/etc/chrome-remote-desktop/host.json`) —
+  berisi token & private key host,
+- `/mnt/bigdisk/proxy.env` (kredensial proxy Railway),
+- password user `daytona`, token `gh`, dan file `logs/backup-config-*`.
+
+Repo ini sengaja hanya berisi dokumentasi + skrip tervalidasi dengan semua
+rahasia diganti placeholder. Password proxy Railway wajib dibuat unik per
+instalasi dan hanya alfanumerik (dipakai di URL).

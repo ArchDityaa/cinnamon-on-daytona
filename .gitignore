@@ -1,0 +1,9 @@
+# Rahasia & status lokal — jangan pernah di-commit
+proxy.env
+*.env
+logs/
+backup-config-*.json
+host#*.json
+host.json
+crd.pid
+*.log
