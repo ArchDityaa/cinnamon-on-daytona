@@ -38,6 +38,8 @@ characteristic of CRD framebuffer captures, not desktop corruption).
 7. [Troubleshooting](#7-troubleshooting)
 8. [Security](#8-security)
 9. [File map](#9-file-map)
+10. [Disclaimer and terms of use](#10-disclaimer-and-terms-of-use)
+11. [Developer info](#11-developer-info)
 
 ---
 
@@ -369,3 +371,94 @@ Never commit or share:
 This repository intentionally contains only documentation and the validated
 scripts with every secret replaced by placeholders. Railway proxy passwords
 must be unique per installation and alphanumeric-only (they travel inside URLs).
+
+## 9. File map
+
+In this repository:
+
+```
+cinnamon-on-daytona/
+├── README.md          # documentation (Bahasa Indonesia)
+├── README.en.md       # documentation (English)
+├── install.sh         # one-command installer (section 3.0)
+├── LICENSE            # MIT license
+├── assets/            # real screenshots from the documented machine
+└── scripts/           # start.sh, stop.sh, restart.sh, proxy.sh,
+                       # chroot-run.sh, pair-crd.sh, run-crd.sh
+```
+
+On the machine (runtime, **not** part of the repository):
+
+```
+/var/lib/docker/crd-big/            # = BIG in the scripts
+├── rootfs/                         # Debian 13 + Cinnamon + CRD chroot
+├── logs/                           # crd-host.log, lifecycle.log, backup-config-*
+├── proxy.env                       # Railway proxy credentials (600, secret!)
+└── *.sh                            # active copies of the operational scripts
+/mnt/bigdisk                        # bind mount of the BIG directory above
+```
+
+## 10. Disclaimer and terms of use
+
+### Disclaimer
+
+- This is an unofficial community project by a user. It is **not affiliated
+  with, sponsored, or endorsed by** Daytona, Google (Chrome Remote Desktop),
+  the Cinnamon/Linux Mint project, Railway, GOST, or Debian.
+- All documentation and scripts are provided **"as is"**, without warranty of
+  any kind — express or implied — including fitness for a particular purpose,
+  freedom from errors, or compatibility with future sandbox configurations.
+- The developer is not liable for data loss, loss of access, third-party
+  service charges, account suspension, or legal consequences arising from
+  anyone's use of this documentation or these scripts.
+- Everything measured and tested here is specific to the sandbox image,
+  package versions, and egress policy at the time of writing. Third-party
+  platforms change without notice, so some steps may need adjustment later.
+
+### Terms of use
+
+By using this repository you agree to the following:
+
+1. **Only use it on services/sandboxes you own or are authorized to use**,
+   and comply with the terms of service of Daytona, Google, Railway, and
+   the laws and regulations applicable in your jurisdiction.
+2. **Network use is your responsibility.** The proxy tunnel in section 6 is
+   intended solely for lawful internet access from your own sandbox. Make
+   sure your usage complies with your provider's network policy. Do not use
+   it for unlawful activity, service abuse, spam, or evading payment that
+   is legitimately due.
+3. **Costs are yours.** Third-party services (e.g. Railway) may charge you
+   once free credit is exhausted. Monitor quotas/balances regularly; this
+   project covers no bills of any kind.
+4. **Keep your secrets secret.** Never commit or share pairing codes, PINs,
+   tokens (including CRD config contents), passwords, or `proxy.env`.
+   Rotate credentials immediately if compromise is suspected. Changing the
+   CRD PIN is only possible by re-pairing.
+5. **Technical risk is yours.** The scripts run with root/sudo privileges
+   inside the sandbox. The installer deliberately never formats any raw
+   disk, but backing up important data before running it is your own
+   responsibility.
+6. Code and documentation in this repository are licensed under **MIT**
+   (see [LICENSE](LICENSE)). Third-party components (Debian, Cinnamon,
+   Firefox, Chrome Remote Desktop, GOST, etc.) remain under their own licenses.
+7. Support is **best-effort** via GitHub Issues — no response-time or
+   resolution guarantees.
+
+## 11. Developer info
+
+- **Developer & maintainer:** ArchDityaa
+  ([@ArchDityaa](https://github.com/ArchDityaa)). This project was built and
+  tested end-to-end inside a Daytona sandbox (Debian 13) in December 2026,
+  including every terminal fix, operational script, and network tunnel
+  documented here.
+- **Contact & support:** through this repository's
+  [GitHub Issues](https://github.com/ArchDityaa/cinnamon-on-daytona/issues).
+  No personal email is published in this repository. **Never paste
+  credentials, tokens, pairing codes, or PINs into an issue.**
+- **Contributing:** fork → feature branch → keep changes minimal → make sure
+  every script passes `bash -n` → open a Pull Request describing the change
+  and the symptom it fixes. Documentation updates that reflect platform
+  behaviour changes (egress filter, CRD, packages) are especially welcome.
+- **Credits:** thanks to the Cinnamon/Linux Mint project, the Chrome Remote
+  Desktop team, the GOST (go-gost) developers, Railway, the Debian project,
+  and Daytona for the platforms that made all of this possible.

@@ -40,6 +40,8 @@ di tengah adalah ciri khas tangkapan framebuffer CRD, bukan kerusakan desktop).
 7. [Troubleshooting](#7-troubleshooting)
 8. [Keamanan](#8-keamanan)
 9. [Struktur file](#9-struktur-file)
+10. [Disclaimer dan ketentuan pengguna](#10-disclaimer-dan-ketentuan-pengguna)
+11. [Info developer](#11-info-developer)
 
 ---
 
@@ -386,3 +388,95 @@ Jangan pernah commit / bagikan:
 Repo ini sengaja hanya berisi dokumentasi + skrip tervalidasi dengan semua
 rahasia diganti placeholder. Password proxy Railway wajib dibuat unik per
 instalasi dan hanya alfanumerik (dipakai di URL).
+
+## 9. Struktur file
+
+Di repo ini:
+
+```
+cinnamon-on-daytona/
+├── README.md          # dokumentasi (Bahasa Indonesia)
+├── README.en.md       # dokumentasi (English)
+├── install.sh         # installer satu perintah (bagian 3.0)
+├── LICENSE            # lisensi MIT
+├── assets/            # screenshot asli dari mesin yang didokumentasikan
+└── scripts/           # start.sh, stop.sh, restart.sh, proxy.sh,
+                       # chroot-run.sh, pair-crd.sh, run-crd.sh
+```
+
+Di mesin (runtime, **tidak** termasuk di repo):
+
+```
+/var/lib/docker/crd-big/            # = BIG di skrip-skripnya
+├── rootfs/                         # chroot Debian 13 + Cinnamon + CRD
+├── logs/                           # crd-host.log, lifecycle.log, backup-config-*
+├── proxy.env                       # kredensial proxy Railway (600, rahasia!)
+└── *.sh                            # salinan skrip operasional aktif
+/mnt/bigdisk                        # bind-mount dari direktori BIG di atas
+```
+
+## 10. Disclaimer dan ketentuan pengguna
+
+### Disclaimer
+
+- Ini proyek komunitas **tidak resmi** yang dibuat oleh pengguna. Proyek ini
+  **tidak berafiliasi, disponsori, maupun didukung** oleh Daytona, Google
+  (Chrome Remote Desktop), proyek Cinnamon/Linux Mint, Railway, GOST, maupun Debian.
+- Seluruh dokumentasi dan skrip disediakan **"sebagaimana adanya" (as is)**,
+  tanpa jaminan apa pun — tersurat maupun tersirat — termasuk jaminan
+  dapat dipakai untuk tujuan tertentu, bebas error, atau kompatibel dengan
+  semua konfigurasi sandbox di masa mendatang.
+- Pengembang tidak bertanggung jawab atas kerusakan data, kehilangan akses,
+  biaya layanan pihak ketiga, pemblokiran akun, maupun konsekuensi hukum yang
+  timbul dari penggunaan dokumentasi/skrip ini oleh pengguna.
+- Kondisi yang diukur dan diuji bersifat spesifik (gambar sandbox, versi
+  paket, dan kebijakan egress pada saat penulisan). Platform pihak ketiga
+  dapat berubah kapan saja sehingga sebagian langkah mungkin perlu disesuaikan.
+
+### Ketentuan penggunaan
+
+Dengan memakai repo ini kamu menyetujui hal-hal berikut:
+
+1. **Gunakan hanya pada layanan/sandbox yang kamu miliki atau berhak pakai**,
+   dan patuhi ketentuan layanan Daytona, Google, Railway, serta hukum dan
+   peraturan yang berlaku di wilayahmu.
+2. **Tanggung jawab jaringan ada padamu.** Tunnel proxy pada bagian 6 hanya
+   ditujukan untuk mengakses internet dari sandbox milikmu sendiri secara sah.
+   Pastikan pemakaianmu mematuhi kebijakan jaringan penyedia layananmu.
+   Jangan gunakan untuk aktivitas melawan hukum, penyalahgunaan layanan,
+   spam, atau penghindaran pembayaran yang sah.
+3. **Biaya adalah tanggunganmu.** Layanan pihak ketiga (mis. Railway) dapat
+   menimbulkan biaya setelah kredit gratis habis. Pantau kuota/saldo secara
+   berkala; proyek ini tidak menanggung tagihan apa pun.
+4. **Jaga kerahasiaan datamu.** Jangan pernah commit atau bagikan kode pairing,
+   PIN, token (termasuk isi config CRD), password, maupun `proxy.env`.
+   Rotasi kredensial segera bila diduga bocor. Mengganti PIN CRD hanya bisa
+   lewat pairing ulang.
+5. **Risiko teknis ada padamu.** Skrip dijalankan dengan hak root/sudo di dalam
+   sandbox. Installer sengaja tidak pernah memformat disk mentah apa pun,
+   tetapi mencadangkan data penting sebelum menjalankan adalah tanggung
+   jawabmu sendiri.
+6. Kode dan dokumentasi repo ini berlisensi **MIT** (lihat [LICENSE](LICENSE)).
+   Komponen pihak ketiga (Debian, Cinnamon, Firefox, Chrome Remote Desktop,
+   GOST, dst.) tunduk pada lisensi masing-masing.
+7. Dukungan bersifat **upaya terbaik (best-effort)** melalui GitHub Issues —
+   tidak ada jaminan waktu respons maupun resolusi masalah.
+
+## 11. Info developer
+
+- **Pengembang & pemelihara:** ArchDityaa
+  ([@ArchDityaa](https://github.com/ArchDityaa)). Proyek ini dikerjakan dan
+  diuji langsung dari awal sampai akhir di sandbox Daytona (Debian 13) pada
+  Desember 2026, termasuk seluruh perbaikan terminal, skrip operasional,
+  dan tunnel jaringan yang didokumentasikan di sini.
+- **Kontak & dukungan:** melalui
+  [GitHub Issues](https://github.com/ArchDityaa/cinnamon-on-daytona/issues)
+  repo ini. Email pribadi tidak dipublikasikan di repo. **Jangan pernah
+  menempel kredensial, token, kode pairing, atau PIN pada issue.**
+- **Berkontribusi:** fork → branch fitur → buat perubahan sekecil mungkin →
+  pastikan semua skrip lolos `bash -n` → buka Pull Request berisi ringkasan
+  perubahan dan gejala yang diperbaiki. Dokumentasi yang mencerminkan
+  perubahan perilaku platform (egress, CRD, paket) sangat dihargai.
+- **Kredit:** terima kasih kepada proyek Cinnamon/Linux Mint, tim Chrome
+  Remote Desktop, pengembang GOST (go-gost), Railway, distro Debian, dan
+  Daytona atas platform yang memungkinkan semua ini berjalan.
