@@ -15,7 +15,6 @@
 #   sudo ./install.sh --skip-pairing --pin 123456
 #
 # Opsi:
-#   --user <nama>      user dalam rootfs        (default: daytona)
 #   --pin <6+ digit>   PIN CRD + password user   (default: ditanya interaktif)
 #   --big-dir <path>   direktori di disk besar   (default: autodetect)
 #   --skip-pairing     jangan pairing sekarang (pakai restart.sh --repair nanti)
@@ -27,6 +26,8 @@
 # menolak melanjutkan bila kandidatnya adalah overlay root.
 # ============================================================================
 set -u
+# User di dalam rootfs selalu "daytona" — skrip operasional (start/stop/proxy)
+# mengasumsikan nama+uid ini. Jangan diganti tanpa mengubah semua skrip.
 USER_NAME="daytona"
 PIN=""
 BIG_DIR=""
@@ -36,7 +37,6 @@ DRY_RUN=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --user) USER_NAME="${2:?--user butuh nilai}"; shift 2 ;;
     --pin) PIN="${2:?--pin butuh nilai}"; shift 2 ;;
     --big-dir) BIG_DIR="${2:?--big-dir butuh nilai}"; shift 2 ;;
     --skip-pairing) SKIP_PAIRING=1; shift ;;
@@ -108,7 +108,7 @@ apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
 log "Menyalin skrip operasional ke $BIG/ …"
 for s in start.sh stop.sh restart.sh proxy.sh chroot-run.sh pair-crd.sh run-crd.sh; do
   if [ -f "$SRC_DIR/scripts/$s" ]; then
-    sed "s|^BIG=/var/lib/docker/crd-big|BIG=$BIG|" "$SRC_DIR/scripts/$s" > "$BIG/$s"
+    sed "s|/var/lib/docker/crd-big|$BIG|g" "$SRC_DIR/scripts/$s" > "$BIG/$s"
     chmod +x "$BIG/$s"
   else
     echo "⚠️  scripts/$s tidak ditemukan di repo — dilewati."
@@ -124,27 +124,27 @@ else
   log "debootstrap Debian trixie (minbase) ke $ROOT …"
   debootstrap --variant=minbase --arch=amd64 trixie "$ROOT" http://deb.debian.org/debian > "$BIG/logs/debootstrap.log" 2>&1 \
     || { echo "❌ debootstrap gagal, lihat $BIG/logs/debootstrap.log"; exit 1; }
-  cp /etc/apt/sources.list.d/debian.sources "$ROOT/etc/apt/sources.list.d/debian.sources" 2>/dev/null || true
-  rm -f "$ROOT/etc/apt/sources.list"
+  if cp /etc/apt/sources.list.d/debian.sources "$ROOT/etc/apt/sources.list.d/debian.sources" 2>/dev/null; then
+    rm -f "$ROOT/etc/apt/sources.list"
+  fi
 fi
 
 # ---------- 5) Isi rootfs di dalam chroot ----------
 if [ "$SKIP_PKGS" = "0" ]; then
   log "Install Cinnamon full + CRD di chroot (ini bagian terlama, ±5-10 menit)…"
   "$BIG/chroot-run.sh" '
+    set -e
     echo "lightdm shared/default-display-manager select lightdm" | debconf-set-selections
     apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y \
       cinnamon-desktop-environment lightdm sudo wget curl gnupg ca-certificates \
       dbus-x11 x11-xserver-utils locales tzdata fonts-noto-core \
       pipewire pipewire-pulse > /var/log/apt-cinnamon.log 2>&1
-    echo "apt-cinnamon-exit:$?"
-    dpkg --configure -a >> /var/log/apt-cinnamon.log 2>&1
+    dpkg --configure -a >> /var/log/apt-cinnamon.log 2>&1 || true
     wget -q -O /tmp/chrome-remote-desktop_current_amd64.deb \
       https://dl.google.com/linux/direct/chrome-remote-desktop_current_amd64.deb
     apt-get install -y /tmp/chrome-remote-desktop_current_amd64.deb pipewire pipewire-pulse \
       > /var/log/apt-crd.log 2>&1
-    echo "apt-crd-exit:$?"
   ' || { echo "❌ Install di chroot gagal. Cek $ROOT/var/log/apt-*.log"; exit 1; }
 fi
 

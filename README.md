@@ -103,7 +103,8 @@ sudo ./install.sh             # interaktif: deteksi disk besar → rootfs → Ci
 `install.sh` melakukan seluruh langkah 3.1–3.5 di bawah secara idempoten
 (aman dijalankan ulang), termasuk perbaikan `ptmx` dan locale. Pairing tetap
 membutuhkan kode dari akun Google-mu sendiri di tengah proses — installer akan
-memandumu. Opsi lanjutan: `--user`, `--pin`, `--big-dir`, `--skip-pairing`, `--no-gost`.
+memandumu. Opsi lanjutan: `--pin`, `--big-dir`, `--skip-pairing`, `--no-gost`.
+(User di dalam rootfs selalu `daytona` — skrip operasional mengasumsikannya.)
 
 Langkah manual di bawah ini adalah referensi transparan dari apa yang
 dikerjakan installer tersebut satu per satu.

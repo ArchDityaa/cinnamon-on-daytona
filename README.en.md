@@ -85,7 +85,8 @@ sudo ./install.sh             # interactive: detect big disk → rootfs → Cinn
 `install.sh` performs all of steps 3.1–3.5 idempotently (safe to re-run),
 including the `ptmx` and locale fixes. Pairing still needs a code from your own
 Google account in the middle — the installer guides you through it.
-Advanced options: `--user`, `--pin`, `--big-dir`, `--skip-pairing`, `--no-gost`.
+Advanced options: `--pin`, `--big-dir`, `--skip-pairing`, `--no-gost`.
+(The in-rootfs user is always `daytona` — the operational scripts assume it.)
 
 The manual steps below are a transparent reference of what the installer does.
 
