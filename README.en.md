@@ -1,0 +1,370 @@
+# Cinnamon Desktop on a Daytona Sandbox via Chrome Remote Desktop
+
+A complete, field-tested guide to running a **full Cinnamon desktop** accessible
+from your browser (Chrome Remote Desktop / CRD) inside a **Daytona sandbox** —
+including fixing the Cinnamon terminal, `start/stop/restart` operational scripts,
+and a trick for **free internet browsing** behind the sandbox's strict egress filter.
+
+Everything documented here was actually executed and verified end-to-end:
+the desktop renders, the terminal works, and Firefox can open
+`example.com` / `google.com` through the tunnel.
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Platform: Daytona Sandbox](https://img.shields.io/badge/Platform-Daytona%20Sandbox-blue.svg)](#)
+[![Desktop: Cinnamon](https://img.shields.io/badge/Desktop-Cinnamon-green.svg)](#)
+[![Remote: Chrome Remote Desktop](https://img.shields.io/badge/Remote-Chrome%20Remote%20Desktop-orange.svg)](#)
+
+🌐 **Other language:** [Versi Bahasa Indonesia](README.md)
+
+### 📸 Screenshots
+
+| Firefox browsing through the Railway tunnel (`example.com`, previously blocked by the filter) | Working Cinnamon terminal |
+|---|---|
+| ![Firefox Example Domain via tunnel](assets/firefox-via-tunnel.png) | ![Cinnamon terminal](assets/cinnamon-terminal.png) |
+
+Real screenshots from the machine documented here (the black band artifact is
+characteristic of CRD framebuffer captures, not desktop corruption).
+
+---
+
+## Contents
+
+1. [Final architecture](#1-final-architecture)
+2. [Daytona environment facts we measured](#2-daytona-environment-facts-we-measured)
+3. [Setup](#3-setup)
+4. [Operational scripts](#4-operational-scripts)
+5. [Fixing the Cinnamon terminal](#5-fixing-the-cinnamon-terminal)
+6. [Networking & free browsing (Railway + GOST)](#6-networking--free-browsing-railway--gost)
+7. [Troubleshooting](#7-troubleshooting)
+8. [Security](#8-security)
+9. [File map](#9-file-map)
+
+---
+
+## 1. Final architecture
+
+```mermaid
+flowchart LR
+  A["Your local browser"] -->|"CRD TLS/WebRTC"| B["CRD Host<br/>single-process"]
+  B --> C["Debian 13 chroot rootfs<br/>4 TB disk"]
+  C --> D["Virtual Xorg :20"]
+  D --> E["Cinnamon"]
+  E --> F["Firefox"]
+  F -->|"proxy 127.0.0.1:18081"| G["GOST client"]
+  G -->|"wss://*.up.railway.app:443"| H["GOST server on Railway"]
+  H --> I["Free internet"]
+```
+
+The host container itself: Debian 13, **no systemd as PID 1**, only a 10 GB root
+overlay. That is why the entire desktop installation lives in a **chroot rootfs
+on the big disk**, not on the overlay.
+
+## 2. Daytona environment facts we measured
+
+| Item | Measured fact |
+|---|---|
+| Container OS | Debian 13 (trixie) x86_64, sysbox, **not** systemd (`systemd is not running in this container`) |
+| Root overlay | Only 10 GB (≈9 GB free) — not enough headroom for full Cinnamon + Chrome |
+| `/dev/sdb`–`/dev/sdf` (3.9 TB) | Visible in `lsblk` but **permission denied even for root** (`chmod` refused too; uid-map of sysbox). **Never format/mount these.** |
+| Usable big disk | `/dev/mapper/mpatha` **4.0 TB XFS (≈2 TB free)**, mounted at `/var/lib/docker`. Bound to `/mnt/bigdisk` and used as home of the rootfs: `/var/lib/docker/crd-big/rootfs` |
+| User | `daytona` with passwordless `sudo` |
+| Stock `/dev/shm` | only 64 MB (Chrome/CRD need more) |
+| Egress network | **TCP on ports 80/443 only**; TLS only for an **SNI allowlist** (github\*, gitlab, npm, pypi, debian, docker, golang, vercel.com, cloudflare.com apex, dl/googleapis/gstatic). UDP 53 (DNS) passes. Details in [section 6](#6-networking--free-browsing-railway--gost) |
+
+## 3. Setup
+
+### 3.0 One-command install (recommended)
+
+```bash
+git clone https://github.com/ArchDityaa/cinnamon-on-daytona.git
+cd cinnamon-on-daytona
+sudo ./install.sh --dry-run   # optional: preview plan + disk detection
+sudo ./install.sh             # interactive: detect big disk → rootfs → Cinnamon + CRD → pairing → start
+```
+
+`install.sh` performs all of steps 3.1–3.5 idempotently (safe to re-run),
+including the `ptmx` and locale fixes. Pairing still needs a code from your own
+Google account in the middle — the installer guides you through it.
+Advanced options: `--user`, `--pin`, `--big-dir`, `--skip-pairing`, `--no-gost`.
+
+The manual steps below are a transparent reference of what the installer does.
+
+### 3.1 Rootfs on the big disk
+
+```bash
+sudo mkdir -p /var/lib/docker/crd-big/rootfs /mnt/bigdisk
+sudo mount --bind /var/lib/docker/crd-big /mnt/bigdisk
+
+sudo apt-get install -y debootstrap
+sudo debootstrap --variant=minbase --arch=amd64 trixie \
+  /mnt/bigdisk/rootfs http://deb.debian.org/debian
+```
+
+### 3.2 Correct chroot mounts — the most fragile part under sysbox
+
+See `scripts/chroot-run.sh` (used by every other script). Key points:
+
+- **Bind device files one by one** (`null zero full random urandom tty`):
+  recursive bind of `/dev` does not work under sysbox; without this,
+  `/dev/null` can be a regular file and package postinst scripts
+  (exim4, dictionaries-common) fail.
+- **Dedicated devpts, not a bind**:
+  `mount -t devpts -o ptmxmode=666,mode=620 devpts $ROOT/dev/pts`
+  A sysbox bind of `/dev/pts` **does not carry `ptmx`** → the terminal dies (section 5).
+- **`mount -t tmpfs -o size=2G` on `/dev/shm`** (stock is only 64 MB).
+- **Fresh `/proc`** via `mount -t proc proc …` — the old `/proc` bind proved stale/empty.
+- Copy the host's `resolv.conf`, sync `hostname`, and add the hostname to the
+  rootfs `/etc/hosts` (sudo inside the chroot complains about name resolution otherwise).
+
+### 3.3 Install full Cinnamon + user
+
+```bash
+# inside the chroot (scripts/chroot-run.sh '...')
+apt-get update
+echo "lightdm shared/default-display-manager select lightdm" | debconf-set-selections
+apt-get install -y cinnamon-desktop-environment lightdm sudo wget curl gnupg \
+  ca-certificates dbus-x11 x11-xserver-utils locales tzdata fonts-noto-core
+
+groupadd -g 1001 daytona
+useradd -m -u 1001 -g 1001 -G sudo -s /bin/bash daytona
+echo "daytona ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/daytona-nopasswd   # chmod 440
+echo "daytona:SET_YOUR_OWN_PASSWORD" | chpasswd   # for screensaver unlock
+localedef -i en_US -f UTF-8 en_US.UTF-8           # CRITICAL, see section 5
+```
+
+Roughly 1,666 packages, final rootfs ≈5 GB — all on the big disk, host overlay barely touched.
+
+### 3.4 CRD session file
+
+`/etc/chrome-remote-desktop-session` in the rootfs (the installer writes exactly this):
+
+```sh
+#!/bin/sh
+export XDG_SESSION_TYPE=x11
+export DESKTOP_SESSION=cinnamon
+export XDG_CURRENT_DESKTOP=X-Cinnamon
+export LIBGL_ALWAYS_SOFTWARE=1
+exec /usr/bin/cinnamon-session
+```
+
+Without `XDG_SESSION_TYPE=x11`, muffin exits immediately with
+`Window manager warning: Unsupported session type` → black screen.
+The session also **requires a system dbus**
+(`dbus-daemon --system`), otherwise `cinnamon-session` aborts with
+`Failed to connect to system bus`.
+
+### 3.5 Chrome Remote Desktop (headless, single-process)
+
+```bash
+# download to the big disk, install in the chroot
+wget https://dl.google.com/linux/direct/chrome-remote-desktop_current_amd64.deb
+apt-get install -y ./chrome-remote-desktop_current_amd64.deb pipewire pipewire-pulse
+```
+
+Pairing (generate the code at https://remotedesktop.google.com/headless from your
+own local browser; **codes are single-use, live for minutes — treat as secrets**):
+
+```bash
+DISPLAY= /opt/google/chrome-remote-desktop/start-host \
+  --code="<FRESH_CODE>" \
+  --redirect-url="https://remotedesktop.google.com/_/oauthredirect" \
+  --name=$(hostname) \
+  --pin=<6+ DIGIT PIN> \
+  --host-type=single-process
+```
+
+Hard-won notes:
+
+- **Always pass `--host-type=single-process`.** The default multi-process mode
+  needs systemd + GDM, which do not exist here → it fails at
+  `systemctl --now … refusing` / `org.gnome.DisplayManager was not provided`.
+- Even the single-process starter tries `systemctl` for the
+  `chrome-remote-desktop@<user>.service` unit and *looks* like it failed —
+  **but the pairing registration succeeded** and the config is saved. Don't
+  re-pair yet; check for
+  `~/.config/chrome-remote-desktop/host#<machine-id-hash>.json`.
+  (The file `/etc/chrome-remote-desktop/host.json` belongs to multi-process
+  mode — don't confuse or copy it around.)
+- The correct way to run the host is to **execute exactly what the systemd
+  unit's `ExecStart` says** (that is what `scripts/start.sh` does):
+
+  ```
+  User=daytona
+  Environment=XDG_SESSION_CLASS=user XDG_SESSION_TYPE=x11
+  ExecStart=/opt/google/chrome-remote-desktop/chrome-remote-desktop --start --new-session
+  ```
+
+- Success signature in the log: `Signaling connected`, then
+  **`Host ready to receive connections`**.
+- Changing the PIN requires a fresh pairing; the web UI cannot do it.
+
+## 4. Operational scripts
+
+All scripts live in [`scripts/`](scripts/) (on the reference machine they are in
+`/mnt/bigdisk/`). All are idempotent, use an `flock` against races, log to
+`logs/lifecycle.log`, and share exit codes:
+`0` success · `2` already running · `3` re-pairing required · `4` start failure.
+
+| Script | Purpose |
+|---|---|
+| `start.sh` | Pairing preflight → chroot mount prep → system bus → clean orphan `:20` Xorg → launch host (setsid, user daytona) → 30 s healthcheck (wrapper + Xorg + session + "Host ready" log line) |
+| `stop.sh` | Graceful `chrome-remote-desktop --stop`, then targeted SIGTERM/SIGKILL fallback limited to this CRD session's process tree (with ancestor/process-group self-guards), verify clean. The system bus intentionally stays up |
+| `restart.sh` | `stop` then `start`. `--repair <code> [pin]` mode: back up old config → re-pair → verify new config → start |
+| `pair-crd.sh` | Single-process pairing wrapper. **Exit code 1 is normal** (systemctl fails) — success is judged by the new config + log, not the exit code |
+| `proxy.sh` | Free-browsing tunnel (section 6): `start/stop/status/test` |
+| `chroot-run.sh` | Enter the chroot with the correct mounts |
+| `run-crd.sh` | Legacy alias of `start.sh` |
+
+### "Re-pairing required" handler
+
+`start.sh` validates the pairing config **before** starting anything. Triggers:
+
+- no `host#*.json` config found,
+- corrupt JSON / missing required fields (`host_id`, `oauth_refresh_token`, `private_key`, `host_secret_hash`),
+- the host log shows Google rejecting the token (OAuth error / 401 / revoked — e.g. the device was deleted on the web).
+
+When triggered: startup aborts cleanly (exit 3, no retry loop), a corrupt config is
+backed up to `logs/backup-config-<timestamp>.json`, and a clear message points to:
+
+```bash
+sudo /mnt/bigdisk/restart.sh --repair '<FRESH_CODE>' '<PIN>'
+```
+
+There is intentionally no automatic pairing — a code can only be minted from your
+own Google login and lives for minutes. This repo never hardcodes a PIN.
+
+## 5. Fixing the Cinnamon terminal
+
+Symptom: clicking Terminal does nothing. Session log:
+
+```
+Error constructing proxy for org.gnome.Terminal: … Process org.gnome.Terminal exited with status 9
+```
+
+Two independent root causes, both fixed:
+
+1. **Missing `/dev/ptmx`** — sysbox's `/dev/pts` bind does not carry `ptmx`, so
+   no pseudo-terminal can be allocated (`OSError: out of pty devices`).
+   Fix: the dedicated devpts mount from section 3.2 (`ptmxmode=666`).
+2. **Locale `en_US.UTF-8` not generated** — the CRD session carries
+   `LC_ALL=en_US.UTF-8`; `gnome-terminal-server` dies instantly on dbus
+   activation when that locale does not exist (it worked fine on a fresh bus
+   without `LC_ALL` — that was the distinguishing experiment).
+   Fix: `localedef -i en_US -f UTF-8 en_US.UTF-8` (persistent in the rootfs),
+   plus `start.sh` ensures the locale exists at every start and scrubs
+   `LC_ALL=C.UTF-8` for the session launch.
+
+Related dbus-activation fix for a systemd-less container: the `SystemdService=`
+line was removed from `/usr/share/dbus-1/services/org.gnome.Terminal.service`
+(backup kept in `logs/org.gnome.Terminal.service.bak`) so dbus-daemon execs the
+binary directly.
+
+**Screensaver:** an idle session locks. The `daytona` user needs a real password
+(`chpasswd`, see 3.3) to unlock, and auto-lock is disabled:
+
+```bash
+gsettings set org.cinnamon.desktop.screensaver lock-enabled false
+gsettings set org.cinnamon.desktop.session idle-delay 0
+```
+
+## 6. Networking & free browsing (Railway + GOST)
+
+### 6.1 Sandbox egress policy (measured)
+
+| Path | Result |
+|---|---|
+| DNS (UDP 53 to public resolvers) | ✅ |
+| TCP 80/443 to arbitrary IPs | ✅ connects; outcome then depends on SNI |
+| TLS with allowlisted SNI (github\*, gitlab, npm, debian, docker, vercel.com, cloudflare.com apex, dl/googleapis/gstatic) | ✅ |
+| TLS with any other SNI (`google.com`, `example.com`, …) | ❌ `Connection reset by peer` mid-handshake |
+| Non-80/443 TCP (8080, 9001, 51820, 22, …) | ❌ timeout/drop |
+| Vanilla Tor | ❌ handshake passes (no SNI), stalls at 10% (consensus fetch blocked) |
+| obfs4 bridges (:443) | ❌ non-TLS payload on 443 reset instantly |
+| WebTunnel bridges | ❌ bridge domains are not allowlisted |
+| Cloudflare WARP | ❌ registration domain reset; fronting via `cloudflare.com` rejected 403 by the edge |
+| Public CORS proxies / Tailscale / Codespaces domains | ❌ reset |
+
+Conclusion: the only thing that gets through is **genuine TLS on port 443 with an
+allowlisted SNI** to a server that actually runs a tunnel behind it. The one
+free hosting platform whose app domains pass the filter in this sandbox is
+**Railway** (`*.up.railway.app`).
+
+### 6.2 Server: GOST on Railway (WebSocket listener)
+
+On Railway (new project → *Deploy a Docker Image* `gogost/gost:latest`):
+
+- **Custom Start Command** (choose your own credentials; password must be alphanumeric):
+  ```
+  gost -L ws://USER:PASSWORD@:8080
+  ```
+- **Networking → Generate Domain**, target port **8080**.
+
+Two traps proven in the field:
+
+- Do **not** use `$PORT` in the start command — it is not always shell-expanded,
+  the app crash-loops, and the domain answers `502` with `x-railway-fallback: true`.
+  A fixed port `8080` + matching domain target port is the working pattern.
+- Do **not** use a plain `http://` listener — Railway's HTTP edge **rejects
+  CONNECT (405)**. A `ws://` listener (WebSocket upgrade) is forwarded by the
+  edge correctly and, from the sandbox, looks like ordinary TLS to Railway.
+
+### 6.3 Client: local GOST + Firefox
+
+GOST 3.3.3 binary lives in the rootfs (`/opt/gost/gost`, from
+github.com/go-gost/gost releases). The chain used by `scripts/proxy.sh`:
+
+```
+Firefox ─► http://127.0.0.1:18081 (local GOST client)
+        └─► wss://USER:PASS@<host>.up.railway.app:443   (GOST client → Railway server)
+             └─► final destination (example.com, google.com, …) also verified HTTP 200
+```
+
+```bash
+sudo /mnt/bigdisk/proxy.sh start <host.up.railway.app> <user> <password>
+sudo /mnt/bigdisk/proxy.sh status   # includes example.com + deb.debian.org tests via tunnel
+sudo /mnt/bigdisk/proxy.sh stop     # kill client + remove Firefox proxy config
+```
+
+Credentials are stored in `/mnt/bigdisk/proxy.env` (mode `600`,
+**never commit it** — this repo only carries its shape, not real values).
+
+**Firefox trap:** the policy file alone
+(`distribution/policies.json`) was proven **not to be applied** by Debian's
+Firefox ESR here — Firefox connected directly and hit
+`PR_CONNECT_RESET_ERROR`. What works: write the proxy prefs directly into the
+profile (`network.proxy.type=1`, `http/ssl → 127.0.0.1:18081`) in
+`~/.config/mozilla/firefox/*.default-esr/prefs.js`. `proxy.sh` does both
+(policy + prefs) automatically and removes them again on `stop`.
+Firefox must be reopened after the proxy is installed/removed.
+
+> Cost note: Railway requires a card for its trial. If the credit runs out the
+> tunnel dies — diagnose with `proxy.sh status`.
+
+## 7. Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Black screen after connecting CRD | Empty `XDG_SESSION_TYPE` → muffin exits | Session file in 3.4 |
+| `cinnamon-session` aborts about the system bus | No system dbus running | `start.sh` starts `dbus-daemon --system` |
+| CRD `Couldn't start host` (systemctl) | Starter can't use systemd | Normal — run the unit's `ExecStart` manually (`start.sh` does) |
+| Pairing `OAuth error` | Code expired/already used | Mint a fresh code, use within minutes |
+| Terminal exits with status 9 | Missing `ptmx` and/or ungenerated `en_US.UTF-8` locale | Section 5 |
+| dpkg failures in exim4/dictionaries-common during install | `/dev/null` is a regular file in the chroot | Bind device files (3.2), then `dpkg --configure -a` |
+| Firefox `PR_CONNECT_RESET_ERROR` | Proxy not in profile prefs / tunnel down | `proxy.sh start`, verify prefs written, reopen Firefox |
+| Railway domain answers 502 `x-railway-fallback` | App crashing / port mismatch | Fixed port `8080` in start command + same target port on the domain |
+| Lock screen asks for a password | Screensaver locked, user has no password | Set the `daytona` password + disable lock (section 5) |
+| `start.sh` exits with code 2 | Host already running | Normal — use `restart.sh` for a full cycle |
+
+## 8. Security
+
+Never commit or share:
+
+- CRD pairing codes and PIN (changing the PIN requires a fresh pairing),
+- CRD config contents (`host#*.json`, `/etc/chrome-remote-desktop/host.json`) —
+  they contain the host token and private key,
+- `/mnt/bigdisk/proxy.env` (Railway proxy credentials),
+- the `daytona` password, `gh` tokens, and `logs/backup-config-*` files.
+
+This repository intentionally contains only documentation and the validated
+scripts with every secret replaced by placeholders. Railway proxy passwords
+must be unique per installation and alphanumeric-only (they travel inside URLs).

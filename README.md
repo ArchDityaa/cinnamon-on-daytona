@@ -11,6 +11,24 @@ sampai tuntas: desktop tampil, terminal berfungsi, dan Firefox bisa membuka
 
 ---
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Platform: Daytona Sandbox](https://img.shields.io/badge/Platform-Daytona%20Sandbox-blue.svg)](#)
+[![Desktop: Cinnamon](https://img.shields.io/badge/Desktop-Cinnamon-green.svg)](#)
+[![Remote: Chrome Remote Desktop](https://img.shields.io/badge/Remote-Chrome%20Remote%20Desktop-orange.svg)](#)
+
+🌐 **Bahasa lain:** [English version](README.en.md)
+
+### 📸 Tangkapan layar
+
+| Firefox browsing lewat tunnel Railway (`example.com` yang tadinya diblokir filter) | Terminal Cinnamon yang sudah berfungsi |
+|---|---|
+| ![Firefox Example Domain via tunnel](assets/firefox-via-tunnel.png) | ![Terminal Cinnamon](assets/cinnamon-terminal.png) |
+
+Tangkapan layar asli dari mesin yang didokumentasikan di sini (artefak garis hitam
+di tengah adalah ciri khas tangkapan framebuffer CRD, bukan kerusakan desktop).
+
+---
+
 ## Daftar isi
 
 1. [Arsitektur akhir](#1-arsitektur-akhir)
@@ -41,6 +59,20 @@ Firefox (di Cinnamon)
                   └─► internet bebas
 ```
 
+Diagram yang sama dalam bentuk Mermaid (ter-render otomatis di GitHub):
+
+```mermaid
+flowchart LR
+  A["Browser lokal<br/>(kamu)"] -->|"CRD TLS/WebRTC"| B["CRD Host<br/>single-process"]
+  B --> C["Chroot rootfs Debian 13<br/>disk 4 TB"]
+  C --> D["Xorg :20 virtual"]
+  D --> E["Cinnamon"]
+  E --> F["Firefox"]
+  F -->|"proxy 127.0.0.1:18081"| G["GOST client"]
+  G -->|"wss://*.up.railway.app:443"| H["GOST server di Railway"]
+  H --> I["Internet bebas"]
+```
+
 Container host-nya sendiri: Debian 13, **tanpa systemd sebagai PID 1**, overlay root
 hanya 10 GB. Karena itu seluruh instalasi desktop ditaruh di **rootfs chroot di disk
 besar**, bukan di overlay.
@@ -58,6 +90,23 @@ besar**, bukan di overlay.
 | Egress network | **TCP hanya port 80/443** (port lain timeout/drop). TLS hanya untuk **SNI allowlist** (github\*, gitlab, npm, pypi, debian, docker, golang, vercel.com, cloudflare.com apex, dl/googleapis/gstatic). UDP 53 (DNS) lolos. Detail di [bagian 6](#6-jaringan--browsing-bebas-railway--gost) |
 
 ## 3. Setup dari nol
+
+### 3.0 Instalasi satu perintah (disarankan)
+
+```bash
+git clone https://github.com/ArchDityaa/cinnamon-on-daytona.git
+cd cinnamon-on-daytona
+sudo ./install.sh --dry-run   # opsional: lihat rencana + deteksi disk dulu
+sudo ./install.sh             # interaktif: deteksi disk besar → rootfs → Cinnamon + CRD → pairing → start
+```
+
+`install.sh` melakukan seluruh langkah 3.1–3.5 di bawah secara idempoten
+(aman dijalankan ulang), termasuk perbaikan `ptmx` dan locale. Pairing tetap
+membutuhkan kode dari akun Google-mu sendiri di tengah proses — installer akan
+memandumu. Opsi lanjutan: `--user`, `--pin`, `--big-dir`, `--skip-pairing`, `--no-gost`.
+
+Langkah manual di bawah ini adalah referensi transparan dari apa yang
+dikerjakan installer tersebut satu per satu.
 
 ### 3.1 Rootfs di disk besar
 
