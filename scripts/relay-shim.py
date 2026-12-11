@@ -87,9 +87,14 @@ class Realtime:
                  "ref": str(self.ref), "join_ref": "1"}
         try:
             async with self.send_lock:
-                await self.ws.send(json.dumps(frame))
+                # timeout + force-close on a hung send: a half-open socket
+                # must trigger reconnect instead of blocking every sender
+                # (flush/resend loops) behind the lock forever. Unacked
+                # chunks are retransmitted after reconnect by design.
+                await asyncio.wait_for(self.ws.send(json.dumps(frame)), timeout=5)
         except Exception:
-            pass
+            try: await self.ws.close()
+            except Exception: pass
 
     async def recv_loop(self, on_payload):
         async for raw in self.ws:
