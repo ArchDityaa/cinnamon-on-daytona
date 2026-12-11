@@ -488,7 +488,16 @@ keduanya di-reset.
   parameter `apikey` (sudah benar di `relay-shim.py`).
 - **Android membekukan proses background.** Tanpa `termux-wake-lock`,
   foreground yang persisten, dan Battery Optimization dimatikan, shim
-  bisa dibekukan diam-diam saat aplikasi lain dibuka.
+  bisa dibekukan diam-diam saat aplikasi lain dibuka. Terverifikasi:
+  tanpa **Battery → Unrestricted** untuk Termux, `dumpsys deviceidle
+  whitelist` kosong untuk Termux dan prosesnya dibekukan Android.
+  Mitigasi yang terpasang: watchdog di kedua sisi
+  (`scripts/watchdog-termux.sh` me-restart tunnel bila proses mati/tidak
+  ada koneksi established; `scripts/watchdog-sandbox.sh` mengetes tunnel
+  tiap 60 detik dan me-restart sisi sandbox setelah 2x gagal), plus
+  `ping_interval/ping_timeout` 10 detik di shim agar socket Realtime
+  yang basi terdeteksi dan disambung ulang dalam ~20 detik, bukan
+  menggantung selamanya.
 
 Catatan biaya/limit: Supabase free tier (project bisa pause setelah
 inaktivitas — kunjungi lagi untuk unpause; anon/publishable key memang
@@ -546,7 +555,8 @@ cinnamon-on-daytona/
 └── scripts/           # start.sh, stop.sh, restart.sh, proxy.sh,
                        # chroot-run.sh, pair-crd.sh, run-crd.sh,
                        # relay-shim.py, gost-server.yaml.example,
-                       # start-termux-chain.sh (6.4)
+                       # start-termux-chain.sh, watchdog-termux.sh,
+                       # watchdog-sandbox.sh (6.4)
 ```
 
 Di mesin (runtime, **tidak** termasuk di repo):

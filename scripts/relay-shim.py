@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Relay shim: reliable byte-stream tunnel over Supabase Realtime broadcast.
+"""Relay shim v3: reliable byte-stream tunnel over Supabase Realtime broadcast.
 
-Broadcast is treated as an unreliable datagram transport underneath a
-small reliable layer:
+Same roles/CLI as shim2, but broadcast is treated as an unreliable datagram
+transport underneath a small reliable layer:
 - sender coalesces bytes (flush every 50 ms or per 16 KB chunk) to keep the
   broadcast message rate low,
 - every chunk carries a per-session sequence number,
@@ -42,7 +42,9 @@ class Realtime:
         self.send_lock = asyncio.Lock()
 
     async def connect(self):
-        self.ws = await ws_connect(RT_URL, max_size=None)
+        # faster ping/pong so a half-open (stale) realtime socket is
+        # detected and reconnected within ~20s instead of hanging forever
+        self.ws = await ws_connect(RT_URL, max_size=None, ping_interval=10, ping_timeout=10)
         self.ref += 1
         join = {
             "topic": f"realtime:{TOPIC}",

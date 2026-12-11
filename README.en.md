@@ -473,7 +473,15 @@ this tunnel while being reset when dialed directly from the sandbox.
   `apikey` parameter (already correct in `relay-shim.py`).
 - **Android freezes background processes.** Without `termux-wake-lock`,
   a foregrounded session, and Battery Optimization disabled, the shim can
-  be silently frozen when you switch apps.
+  be silently frozen when you switch apps. Verified: without **Battery →
+  Unrestricted** for Termux, `dumpsys deviceidle whitelist` has no Termux
+  entry and Android freezes it. Mitigations in place: watchdogs on both
+  sides (`scripts/watchdog-termux.sh` restarts the tunnel if a component
+  dies or no established connection remains; `scripts/watchdog-sandbox.sh`
+  probes the tunnel every 60 s and restarts the sandbox side after 2
+  failures), plus 10 s `ping_interval`/`ping_timeout` in the shim so a
+  stale Realtime socket is detected and reconnected within ~20 s instead
+  of hanging forever.
 
 Cost/limits: Supabase's free tier (projects can pause after inactivity —
 revisit to unpause; the anon/publishable key is designed for public
@@ -531,7 +539,8 @@ cinnamon-on-daytona/
 └── scripts/           # start.sh, stop.sh, restart.sh, proxy.sh,
                        # chroot-run.sh, pair-crd.sh, run-crd.sh,
                        # relay-shim.py, gost-server.yaml.example,
-                       # start-termux-chain.sh (6.4)
+                       # start-termux-chain.sh, watchdog-termux.sh,
+                       # watchdog-sandbox.sh (6.4)
 ```
 
 On the machine (runtime, **not** part of the repository):
