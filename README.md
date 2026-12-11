@@ -27,6 +27,13 @@ sampai tuntas: desktop tampil, terminal berfungsi, dan Firefox bisa membuka
 Tangkapan layar asli dari mesin yang didokumentasikan di sini (artefak garis hitam
 di tengah adalah ciri khas tangkapan framebuffer CRD, bukan kerusakan desktop).
 
+<p align="center">
+  <img src="assets/cinnamon-termux.gif" alt="Ilustrasi animasi: Cinnamon di Daytona, masalah egress terfilter, dan solusi Termux + Supabase Realtime" width="854">
+</p>
+
+**Ilustrasi animasi 10 detik** — dari desktop Cinnamon via CRD, masalah filter
+egress sandbox, sampai solusi relay Termux + Supabase Realtime (bagian 6.4).
+
 ---
 
 ## Daftar isi

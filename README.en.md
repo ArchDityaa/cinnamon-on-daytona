@@ -25,6 +25,14 @@ the desktop renders, the terminal works, and Firefox can open
 Real screenshots from the machine documented here (the black band artifact is
 characteristic of CRD framebuffer captures, not desktop corruption).
 
+<p align="center">
+  <img src="assets/cinnamon-termux.gif" alt="Animated illustration: Cinnamon on Daytona, the filtered-egress problem, and the Termux + Supabase Realtime solution" width="854">
+</p>
+
+**10-second animated illustration** — from the Cinnamon desktop via CRD, the
+sandbox egress filter problem, to the Termux + Supabase Realtime relay
+solution (section 6.4).
+
 ---
 
 ## Contents
