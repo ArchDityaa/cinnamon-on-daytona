@@ -506,6 +506,47 @@ sendiri — generate acak per instalasi, jangan commit). Keandalan tunnel
 sepenuhnya bergantung HP tetap online: baterai, sinyal, dan Termux tidak
 dibunuh OS.
 
+### 6.5 Device alternatif: GitHub Actions runner (renewal otomatis tiap ~6 jam)
+
+Slot *device* pada diagram 6.4 tidak harus Termux. **GitHub-hosted runner**
+bisa mengisinya: workflow [`.github/workflows/tunnel.yml`](.github/workflows/tunnel.yml)
+di repo ini menjalankan GOST server + `relay-shim.py --role device` di
+`ubuntu-latest` dan join ke room Realtime yang sama — sisi sandbox tidak
+berubah sama sekali. Terbukti end-to-end (termasuk saat Termux dimatikan
+penuh): `example.com`/`google.com` membalas HTTP 200 lewat egress runner.
+
+Batasnya keras: satu job hosted maksimal **360 menit**. Karena itu workflow
+ini dirancang untuk berganti sendiri:
+
+- Hold default **20.700 detik (5j45m)** per run, dengan health-check tiap
+  menit (GOST/shim yang mati di-restart di tempat).
+- Di akhir hold, job men-dispatch run berikutnya (`workflow_dispatch` via
+  token `actions: write`), mematikan device lokalnya (menghindari dua
+  device menjawab session yang sama), lalu keluar.
+- `concurrency: tunnel-device` dengan `cancel-in-progress: false`
+  mengantrikan run berikutnya sampai run aktif selesai — tidak ada
+  tumpang-tindih dua device.
+- Gap tunnel saat pergantian teramati **~30–60 detik** per siklus
+  (device lama berhenti → runner baru join); browser-shim sandbox
+  reconnect otomatis ke channel yang sama setelahnya.
+- Aktivasi manual kapan saja dari tab Actions repo ini (input
+  `hold_seconds` bisa diisi kecil, mis. `240`, untuk mengetes siklus
+  renewal dalam menit, bukan jam).
+
+Secrets yang dibutuhkan (Settings → Secrets and variables → Actions):
+`SUPABASE_REF`, `SUPABASE_ANON_KEY`, `ROOM_SECRET`, `GOST_PASS` — sama
+persis dengan nilai yang dipakai sisi sandbox/Termux.
+
+> ⚠️ Risiko yang harus dipahami sebelum memakai jalur ini sebagai jalur
+> utama: GitHub Actions diperuntukkan CI/CD, dan memakainya sebagai server
+> tunnel permanen berisiko dianggap penyalahgunaan sumber daya (run bisa
+> dibatalkan sepihak, runner dicabut, akun ditandai). Renewal otomatis
+> berbasis cron sengaja **tidak** dipakai (jadwal GitHub bisa molor/didrop
+> dan workflow terjadwal di repo publik nonaktif setelah 60 hari tanpa
+> aktivitas) — perpanjangan hanya lewat self-dispatch di atas. Posisikan
+> jalur ini sebagai *fallback gratis darurat*; jalur utama tetap Railway
+> (6.2/6.3, stabil berbayar) dan Termux (6.4, perangkat sendiri).
+
 ## 7. Troubleshooting
 
 | Gejala | Penyebab | Perbaikan |
@@ -551,7 +592,8 @@ cinnamon-on-daytona/
 ├── README.en.md       # dokumentasi (English)
 ├── install.sh         # installer satu perintah (bagian 3.0)
 ├── LICENSE            # lisensi MIT
-├── assets/            # screenshot asli dari mesin yang didokumentasikan
+├── .github/workflows/tunnel.yml  # relay device di Actions runner (6.5)
+├── assets/            # screenshot asli + GIF animasi dari mesin yang didokumentasikan
 └── scripts/           # start.sh, stop.sh, restart.sh, proxy.sh,
                        # chroot-run.sh, pair-crd.sh, run-crd.sh,
                        # relay-shim.py, gost-server.yaml.example,

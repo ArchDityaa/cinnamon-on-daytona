@@ -490,6 +490,47 @@ randomly per installation and never commit it). Tunnel reliability depends
 entirely on the phone staying online: battery, signal, and Termux not
 being killed by the OS.
 
+### 6.5 Alternative device: GitHub Actions runner (auto-renewal every ~6 h)
+
+The *device* slot in the 6.4 diagram does not have to be Termux. A
+**GitHub-hosted runner** can fill it: the
+[`.github/workflows/tunnel.yml`](.github/workflows/tunnel.yml) workflow in
+this repo runs a GOST server + `relay-shim.py --role device` on
+`ubuntu-latest` and joins the same Realtime room — the sandbox side does
+not change at all. Proven end-to-end (including with Termux fully powered
+off): `example.com`/`google.com` return HTTP 200 via the runner's egress.
+
+The hard limit: one hosted job runs at most **360 minutes**. The workflow
+therefore hands itself over:
+
+- Default hold **20,700 s (5h45m)** per run, with a per-minute health
+  check (a dead GOST/shim is restarted in place).
+- At the end of the hold, the job dispatches the next run
+  (`workflow_dispatch` via the `actions: write` token), stops its local
+  device (so two devices never answer the same session), and exits.
+- `concurrency: tunnel-device` with `cancel-in-progress: false` queues
+  the next run until the active one finishes — no device overlap.
+- Observed tunnel gap at handover: **~30–60 s** per cycle (old device
+  stops → new runner joins); the sandbox browser shim reconnects to the
+  same channel automatically.
+- Manual activation anytime from this repo's Actions tab (the
+  `hold_seconds` input can be set small, e.g. `240`, to test the renewal
+  cycle in minutes rather than hours).
+
+Required secrets (Settings → Secrets and variables → Actions):
+`SUPABASE_REF`, `SUPABASE_ANON_KEY`, `ROOM_SECRET`, `GOST_PASS` — exactly
+the values the sandbox/Termux sides use.
+
+> ⚠️ Risks to understand before making this the primary path: GitHub
+> Actions is meant for CI/CD, and using it as a permanent tunnel server
+> risks being treated as resource abuse (runs can be cancelled
+> unilaterally, runners revoked, the account flagged). Cron-based renewal
+> is deliberately **not** used (GitHub schedules can slip/be dropped, and
+> scheduled workflows in public repos disable after 60 days without
+> activity) — extension happens only via the self-dispatch above. Treat
+> this path as a *free emergency fallback*; the primary paths remain
+> Railway (6.2/6.3, stable and paid) and Termux (6.4, your own device).
+
 ## 7. Troubleshooting
 
 | Symptom | Cause | Fix |
@@ -535,7 +576,8 @@ cinnamon-on-daytona/
 ├── README.en.md       # documentation (English)
 ├── install.sh         # one-command installer (section 3.0)
 ├── LICENSE            # MIT license
-├── assets/            # real screenshots from the documented machine
+├── .github/workflows/tunnel.yml  # relay device on an Actions runner (6.5)
+├── assets/            # real screenshots + animated GIF from the documented machine
 └── scripts/           # start.sh, stop.sh, restart.sh, proxy.sh,
                        # chroot-run.sh, pair-crd.sh, run-crd.sh,
                        # relay-shim.py, gost-server.yaml.example,
