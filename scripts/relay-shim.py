@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Relay shim v3: reliable byte-stream tunnel over Supabase Realtime broadcast.
+"""Relay shim: reliable byte-stream tunnel over Supabase Realtime broadcast.
 
-Same roles/CLI as shim2, but broadcast is treated as an unreliable datagram
-transport underneath a small reliable layer:
+Broadcast is treated as an unreliable datagram transport underneath a
+small reliable layer:
 - sender coalesces bytes (flush every 50 ms or per 16 KB chunk) to keep the
   broadcast message rate low,
 - every chunk carries a per-session sequence number,

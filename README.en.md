@@ -217,6 +217,7 @@ All scripts live in [`scripts/`](scripts/) (on the reference machine they are in
 | `proxy.sh` | Free-browsing tunnel (section 6): `start/stop/status/test` |
 | `chroot-run.sh` | Enter the chroot with the correct mounts |
 | `run-crd.sh` | Legacy alias of `start.sh` |
+| `start-termux-chain.sh` | Sandbox side of the Termux chain (section 6.4): browser shim + GOST front from env `SUPABASE_REF`/`SUPABASE_ANON_KEY`/`ROOM_SECRET`/`GOST_USER`/`GOST_PASS` |
 
 ### "Re-pairing required" handler
 
@@ -416,24 +417,29 @@ curl -sSL https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_li
 cp gost-server.yaml.example gost-server.yaml   # fill in your own USER/PASSWORD
 ./gost -C gost-server.yaml &
 
-# Device shim — copy scripts/relay-shim.py to Termux, then:
-python3 shim2.py --role device --ref <PROJECT_REF> \
+# Device shim — copy scripts/relay-shim.py to Termux (e.g. as relay-shim.py), then:
+python3 relay-shim.py --role device --ref <PROJECT_REF> \
   --apikey <ANON_OR_PUBLISHABLE_KEY> --room <ROOM_SECRET> \
   --gost-url ws://127.0.0.1:8080/ws
 ```
 
 Success looks like: `[rt] connected + joined relay-<room>`.
 
-**On the sandbox** (needs `python3` + `pip install websockets` on the host,
-plus the GOST binary the installer already placed):
+**On the sandbox** — prerequisites: a python3 with the `websockets` module
+(e.g. in a venv) and an executable GOST host binary (a copy of the rootfs
+`/opt/gost/gost`, `chmod 755`). The launcher
+[`scripts/start-termux-chain.sh`](scripts/start-termux-chain.sh) starts the
+browser shim + GOST front together:
 
 ```bash
-setsid ~/relay/venv/bin/python ~/relay-shim.py --role browser \
-  --ref <PROJECT_REF> --apikey <ANON_OR_PUBLISHABLE_KEY> \
-  --room <ROOM_SECRET> --port 18091 > ~/relay/browser-shim.log 2>&1 &
-setsid ~/relay/gost -L http://127.0.0.1:18081 \
-  -F ws://USER:PASSWORD@127.0.0.1:18091/ws > ~/relay/gost-front.log 2>&1 &
+SUPABASE_REF=<PROJECT_REF> SUPABASE_ANON_KEY=<ANON_OR_PUBLISHABLE_KEY> \
+ROOM_SECRET=<ROOM_SECRET> GOST_USER=<USER> GOST_PASS=<PASSWORD> \
+PYTHON_BIN=~/relay/venv/bin/python \
+scripts/start-termux-chain.sh
 ```
+
+(`PYTHON_BIN`/`RELAY_SHIM`/`GOST_BIN`/`LOG_DIR` can be overridden via env;
+see the script header.)
 
 Firefox keeps using the same local proxy `127.0.0.1:18081` as in 6.3
 (policy + prefs written the same way; close Firefox before writing prefs,
@@ -516,7 +522,8 @@ cinnamon-on-daytona/
 ├── assets/            # real screenshots from the documented machine
 └── scripts/           # start.sh, stop.sh, restart.sh, proxy.sh,
                        # chroot-run.sh, pair-crd.sh, run-crd.sh,
-                       # relay-shim.py, gost-server.yaml.example (6.4)
+                       # relay-shim.py, gost-server.yaml.example,
+                       # start-termux-chain.sh (6.4)
 ```
 
 On the machine (runtime, **not** part of the repository):

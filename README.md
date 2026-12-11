@@ -235,6 +235,7 @@ Semuanya idempoten, memakai `flock` anti-tabrakan, mencatat ke
 | `proxy.sh` | Tunnel browsing bebas (bagian 6): `start/stop/status/test` |
 | `chroot-run.sh` | Masuk chroot dengan mount yang benar |
 | `run-crd.sh` | Alias lama ke `start.sh` |
+| `start-termux-chain.sh` | Sisi sandbox rantai Termux (bagian 6.4): browser-shim + GOST front dari env `SUPABASE_REF`/`SUPABASE_ANON_KEY`/`ROOM_SECRET`/`GOST_USER`/`GOST_PASS` |
 
 ### Handler "WAJIB PAIRING ULANG"
 
@@ -431,24 +432,29 @@ curl -sSL https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_li
 cp gost-server.yaml.example gost-server.yaml   # isi USER/PASSWORD sendiri
 ./gost -C gost-server.yaml &
 
-# Shim device — salin scripts/relay-shim.py ke Termux, lalu:
-python3 shim2.py --role device --ref <PROJECT_REF> \
+# Shim device — salin scripts/relay-shim.py ke Termux (mis. menjadi relay-shim.py), lalu:
+python3 relay-shim.py --role device --ref <PROJECT_REF> \
   --apikey <ANON_OR_PUBLISHABLE_KEY> --room <ROOM_SECRET> \
   --gost-url ws://127.0.0.1:8080/ws
 ```
 
 Log sukses: `[rt] connected + joined relay-<room>`.
 
-**Langkah di sandbox** (butuh `python3` + `pip install websockets` di host
-sandbox, dan binary GOST yang sudah dipasang installer):
+**Langkah di sandbox** — prasyarat: python3 dengan modul `websockets`
+(mis. di venv) dan binary GOST host yang bisa dieksekusi (salinan dari
+`/opt/gost/gost` di rootfs, `chmod 755`). Launcher
+[`scripts/start-termux-chain.sh`](scripts/start-termux-chain.sh) menyalakan
+browser-shim + GOST front sekaligus:
 
 ```bash
-setsid ~/relay/venv/bin/python ~/relay-shim.py --role browser \
-  --ref <PROJECT_REF> --apikey <ANON_OR_PUBLISHABLE_KEY> \
-  --room <ROOM_SECRET> --port 18091 > ~/relay/browser-shim.log 2>&1 &
-setsid ~/relay/gost -L http://127.0.0.1:18081 \
-  -F ws://USER:PASSWORD@127.0.0.1:18091/ws > ~/relay/gost-front.log 2>&1 &
+SUPABASE_REF=<PROJECT_REF> SUPABASE_ANON_KEY=<ANON_OR_PUBLISHABLE_KEY> \
+ROOM_SECRET=<ROOM_SECRET> GOST_USER=<USER> GOST_PASS=<PASSWORD> \
+PYTHON_BIN=~/relay/venv/bin/python \
+scripts/start-termux-chain.sh
 ```
+
+(`PYTHON_BIN`/`RELAY_SHIM`/`GOST_BIN`/`LOG_DIR` bisa di-override via env;
+detailnya ada di header skrip.)
 
 Firefox tetap memakai proxy lokal `127.0.0.1:18081` yang sama seperti 6.3
 (policy + prefs ditulis dengan cara yang sama; tutup Firefox sebelum
@@ -532,7 +538,8 @@ cinnamon-on-daytona/
 ├── assets/            # screenshot asli dari mesin yang didokumentasikan
 └── scripts/           # start.sh, stop.sh, restart.sh, proxy.sh,
                        # chroot-run.sh, pair-crd.sh, run-crd.sh,
-                       # relay-shim.py, gost-server.yaml.example (6.4)
+                       # relay-shim.py, gost-server.yaml.example,
+                       # start-termux-chain.sh (6.4)
 ```
 
 Di mesin (runtime, **tidak** termasuk di repo):
