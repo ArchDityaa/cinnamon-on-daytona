@@ -402,6 +402,15 @@ dengan peran berbeda. Setiap koneksi GOST dari sandbox menjadi satu *session*
 (uuid); setiap chunk data diberi tag session + arah (`browser`/`device`), dan
 sisi Termux membuka satu koneksi websocket baru ke GOST lokalnya per session.
 
+Broadcast Realtime bersifat *lossy* (pesan bisa jatuh saat channel ramai),
+jadi shim menambah lapisan reliabilitas di atasnya: byte digabung per
+50 ms / 16 KB (bukan satu broadcast per write kecil), setiap chunk dinomori
+urut, penerima mengirim ACK per chunk, dan pengirim me-retransmisi chunk
+yang belum di-ACK setiap 700 ms (termasuk penanda FIN). Tanpa lapisan ini,
+respons handshake GOST yang hanya 62 byte pun bisa hilang dan dial berakhir
+timeout 10 detik (`503` dari sisi client) — terbukti di lapangan saat
+metadata-nya sampai ke server tetapi ClientHello tidak pernah terkirim.
+
 > Kenapa bukan Edge Function sebagai relay pairing? Diuji langsung:
 > koneksi browser dan device bisa mendarat di **isolate Edge Runtime yang
 > berbeda**, sehingga pairing in-memory di Edge Function tidak pernah

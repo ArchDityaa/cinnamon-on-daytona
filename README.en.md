@@ -387,6 +387,16 @@ with different roles. Each GOST connection from the sandbox becomes one
 (`browser`/`device`), and the Termux side opens one fresh websocket to its
 local GOST server per session.
 
+Realtime broadcast is a *lossy* transport (messages can drop when the
+channel is busy), so the shim adds a small reliability layer on top: bytes
+are coalesced per 50 ms / 16 KB (not one broadcast per tiny write), every
+chunk carries a sequence number, the receiver ACKs every chunk, and the
+sender retransmits unacked chunks every 700 ms (including the FIN marker).
+Without this layer, even the 62-byte GOST handshake response can be lost
+and the dial dies at the 10-second timeout (`503` on the client) — proven
+in the field when the client's metadata reached the server but the
+ClientHello was never sent.
+
 > Why not pair the two websockets inside an Edge Function? Tested directly:
 > browser and device connections can land on **different Edge Runtime
 > isolates**, so in-memory pairing in an Edge Function never meets (browser
