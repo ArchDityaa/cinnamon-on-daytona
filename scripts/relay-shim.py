@@ -1,26 +1,30 @@
 #!/usr/bin/env python3
-"""Relay shim v3: reliable byte-stream tunnel over Supabase Realtime broadcast.
+"""Relay shim v4: reliable byte-stream tunnel over Supabase Realtime broadcast.
 
-Same roles/CLI as shim2, but broadcast is treated as an unreliable datagram
-transport underneath a small reliable layer:
-- sender coalesces bytes (flush every 50 ms or per 16 KB chunk) to keep the
-  broadcast message rate low,
-- every chunk carries a per-session sequence number,
-- receiver ACKs every chunk and delivers bytes strictly in order,
-- sender retransmits unacked chunks every 700 ms until acked (incl. FIN).
+Differences from v3 (stability under many parallel sessions):
+- ALL outbound realtime frames (data, acks, heartbeats, retransmits) go
+  through one queue drained by a single writer task: network stalls can
+  never deadlock sender/receiver loops behind a lock.
+- Receivers never await local delivery in the recv loop: chunks are
+  acked, ordered, and handed to a per-session delivery queue drained by
+  that session's own writer task (head-of-line isolation per session).
+- Cumulative ACKs (ack(seq) acknowledges all chunks <= seq).
+- Sender flow window: feed() backpressures when >512 KB is unacked.
+- Coalescing: flush every 100 ms, chunks up to 32 KB.
 
 --role browser : ws server for local GOST client (listen port), per conn = session
 --role device  : per session, ws client to local GOST server (--gost-url)
-Only the sandbox side (browser) listens; the device side (Termux) only
-makes outbound connections.
+Only the sandbox side (browser) listens; the device side (Termux/runner)
+only makes outbound connections.
 """
-import argparse, asyncio, base64, json, time, uuid
+import argparse, asyncio, base64, json, uuid
 from websockets.asyncio.client import connect as ws_connect
 from websockets.asyncio.server import serve as ws_serve
 
-CHUNK = 16384
-FLUSH_S = 0.05
+CHUNK = 32768
+FLUSH_S = 0.1
 RESEND_S = 0.7
+WINDOW = 512 * 1024
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--role", choices=["browser", "device"], required=True)
@@ -39,62 +43,62 @@ class Realtime:
     def __init__(self):
         self.ws = None
         self.ref = 0
-        self.send_lock = asyncio.Lock()
+        self.outq = asyncio.Queue()
 
     async def connect(self):
-        # faster ping/pong so a half-open (stale) realtime socket is
-        # detected and reconnected within ~20s instead of hanging forever
         self.ws = await ws_connect(RT_URL, max_size=None, ping_interval=10, ping_timeout=10)
+        ws = self.ws
         self.ref += 1
+        myref = str(self.ref)
         join = {
             "topic": f"realtime:{TOPIC}",
             "event": "phx_join",
             "payload": {"config": {"broadcast": {"ack": False, "self": False},
                                    "presence": {"key": ""}, "postgres_changes": []},
                         "access_token": args.apikey},
-            "ref": str(self.ref),
-            "join_ref": str(self.ref),
+            "ref": myref,
+            "join_ref": myref,
         }
-        await self.ws.send(json.dumps(join))
+        await ws.send(json.dumps(join))
         while True:
-            msg = json.loads(await self.ws.recv())
-            if msg.get("event") == "phx_reply" and msg.get("ref") == str(self.ref):
+            msg = json.loads(await ws.recv())
+            if msg.get("event") == "phx_reply" and msg.get("ref") == myref:
                 status = msg.get("payload", {}).get("status")
                 print(f"[rt] join reply status={status}", flush=True)
                 if status != "ok":
                     raise RuntimeError(f"join failed: {msg}")
                 break
-        asyncio.create_task(self._heartbeat())
+            print(f"[rt] pre-join msg: {str(msg)[:200]}", flush=True)
+        asyncio.create_task(self._writer(ws))
+        asyncio.create_task(self._heartbeat(ws))
         print("[rt] connected + joined", TOPIC, flush=True)
 
-    async def _heartbeat(self):
-        ws = self.ws
-        while self.ws is ws and ws is not None:
-            await asyncio.sleep(15)
+    async def _writer(self, ws):
+        while self.ws is ws:
+            frame = await self.outq.get()
             try:
-                self.ref += 1
-                await ws.send(json.dumps(
-                    {"topic": "phoenix", "event": "heartbeat", "payload": {}, "ref": str(self.ref)}))
+                await asyncio.wait_for(ws.send(json.dumps(frame)), timeout=5)
             except Exception:
+                try: await ws.close()
+                except Exception: pass
                 return
 
+    async def _heartbeat(self, ws):
+        while self.ws is ws:
+            await asyncio.sleep(15)
+            self.ref += 1
+            self.outq.put_nowait({"topic": "phoenix", "event": "heartbeat",
+                                  "payload": {}, "ref": str(self.ref)})
+
     async def broadcast(self, payload):
-        if self.ws is None:
-            return
+        # non-blocking enqueue; the single writer task serialises sends.
+        # Frames survive a reconnect: on reconnect a new writer drains the
+        # same queue, and per-session ARQ retransmits anything unacked.
         self.ref += 1
         frame = {"topic": f"realtime:{TOPIC}", "event": "broadcast",
                  "payload": {"type": "broadcast", "event": "relay-data", "payload": payload},
                  "ref": str(self.ref), "join_ref": "1"}
-        try:
-            async with self.send_lock:
-                # timeout + force-close on a hung send: a half-open socket
-                # must trigger reconnect instead of blocking every sender
-                # (flush/resend loops) behind the lock forever. Unacked
-                # chunks are retransmitted after reconnect by design.
-                await asyncio.wait_for(self.ws.send(json.dumps(frame)), timeout=5)
-        except Exception:
-            try: await self.ws.close()
-            except Exception: pass
+        self.outq.put_nowait(frame)
 
     async def recv_loop(self, on_payload):
         async for raw in self.ws:
@@ -110,22 +114,17 @@ class Realtime:
 RT = Realtime()
 
 class Sender:
-    """Coalesce -> sequence -> broadcast; retransmit until acked."""
+    """Coalesce -> sequence -> broadcast; retransmit until cumulative-acked."""
     def __init__(self, session):
         self.session = session
         self.buf = bytearray()
         self.next_seq = 0
-        self.unacked = {}  # seq -> [payload_dict, last_send_ts]
+        self.unacked = {}  # seq -> [payload, data_len, last_send_ts]
+        self.unacked_bytes = 0
         self.fin_sent = False
         self.done = asyncio.Event()
         self.tasks = [asyncio.create_task(self._flush_loop()),
                       asyncio.create_task(self._resend_loop())]
-
-    async def feed(self, data: bytes):
-        self.buf.extend(data)
-        while len(self.buf) >= CHUNK:
-            await self._emit(bytes(self.buf[:CHUNK]))
-            del self.buf[:CHUNK]
 
     async def _emit(self, data: bytes, fin=False):
         seq = self.next_seq
@@ -135,37 +134,56 @@ class Sender:
             p["fin"] = True
         else:
             p["data"] = base64.b64encode(data).decode()
-        self.unacked[seq] = [p, time.monotonic()]
+        import time
+        self.unacked[seq] = [p, 0 if fin else len(data), time.monotonic()]
+        self.unacked_bytes += 0 if fin else len(data)
         await RT.broadcast(p)
         if fin:
             self.fin_sent = True
+
+    async def _wait_window(self):
+        while self.unacked_bytes > WINDOW and not self.done.is_set():
+            await asyncio.sleep(0.05)
+
+    async def feed(self, data: bytes):
+        self.buf.extend(data)
+        while len(self.buf) >= CHUNK:
+            await self._wait_window()
+            await self._emit(bytes(self.buf[:CHUNK]))
+            del self.buf[:CHUNK]
 
     async def _flush_loop(self):
         while not self.done.is_set():
             await asyncio.sleep(FLUSH_S)
             if self.buf:
+                await self._wait_window()
                 chunk = bytes(self.buf)
                 self.buf.clear()
                 for i in range(0, len(chunk), CHUNK):
                     await self._emit(chunk[i:i + CHUNK])
 
     async def _resend_loop(self):
+        import time
         while not self.done.is_set():
             await asyncio.sleep(RESEND_S)
             now = time.monotonic()
-            for seq, (p, ts) in list(self.unacked.items()):
+            for seq, (p, _len, ts) in list(self.unacked.items()):
                 if now - ts >= RESEND_S:
-                    self.unacked[seq][1] = now
+                    self.unacked[seq][2] = now
                     await RT.broadcast(p)
 
     def ack(self, seq):
-        self.unacked.pop(seq, None)
+        # cumulative: ack(seq) covers all chunks <= seq
+        for s in [k for k in self.unacked if k <= seq]:
+            self.unacked_bytes -= self.unacked.pop(s)[1]
         if self.fin_sent and not self.unacked:
             self.done.set()
             for t in self.tasks:
                 t.cancel()
 
     async def close(self):
+        # no window wait here: closing must not hang on a dead peer;
+        # remaining chunks are emitted and rely on retransmission/reap timeout
         if self.buf:
             chunk = bytes(self.buf)
             self.buf.clear()
@@ -175,13 +193,13 @@ class Sender:
             await self._emit(b"", fin=True)
 
 class Receiver:
-    """Buffer out-of-order chunks, deliver in order, ack everything."""
-    def __init__(self, session, deliver, on_end):
+    """Order chunks, ack on arrival (cumulative), hand bytes to a
+    per-session delivery queue without blocking the recv loop."""
+    def __init__(self, session, out_queue: asyncio.Queue):
         self.session = session
-        self.deliver = deliver      # async fn(bytes)
-        self.on_end = on_end        # async fn()
+        self.outq = out_queue
         self.expect = 0
-        self.pending = {}           # seq -> (data|None, fin)
+        self.pending = {}
         self.ended = False
 
     async def on_chunk(self, p):
@@ -198,35 +216,50 @@ class Receiver:
             d, f = self.pending.pop(self.expect)
             self.expect += 1
             if d:
-                await self.deliver(d)
+                self.outq.put_nowait(d)
             if f and not self.ended:
                 self.ended = True
-                await self.on_end()
+                self.outq.put_nowait(None)  # end sentinel for writer task
 
 class Session:
     def __init__(self, sid, local_send, local_close):
         self.sid = sid
         self.sender = Sender(sid)
+        self.outq = asyncio.Queue()
         self._local_send = local_send
         self._local_close = local_close
-        self.receiver = Receiver(sid, self._deliver, self._on_end)
+        self.receiver = Receiver(sid, self.outq)
+        self.writer_task = asyncio.create_task(self._writer_loop())
 
-    async def _deliver(self, data):
-        await self._local_send(data)
-
-    async def _on_end(self):
+    async def _writer_loop(self):
         try:
-            await self._local_close()
+            while True:
+                item = await self.outq.get()
+                if item is None:
+                    break
+                await self._local_send(item)
         except Exception:
             pass
+        finally:
+            try: await self._local_close()
+            except Exception: pass
+
+    async def reap(self):
+        try:
+            await asyncio.wait_for(self.sender.done.wait(), timeout=20)
+        except asyncio.TimeoutError:
+            pass
+        self.sender.done.set()
+        for t in self.sender.tasks:
+            t.cancel()
+        self.writer_task.cancel()
 
 # ---------- browser role ----------
 browser_sessions = {}
 
 async def handle_gost_client(local_ws):
     sid = uuid.uuid4().hex
-    sess = Session(sid, local_ws.send,
-                   local_ws.close)
+    sess = Session(sid, local_ws.send, local_ws.close)
     browser_sessions[sid] = sess
     print(f"[browser] gost client connected session={sid[:8]}", flush=True)
     try:
@@ -241,15 +274,7 @@ async def handle_gost_client(local_ws):
         asyncio.create_task(_reap(browser_sessions, sid, sess))
 
 async def _reap(registry, sid, sess):
-    # keep session registered until FIN is acked so acks keep working;
-    # after timeout, stop retransmissions and unregister
-    try:
-        await asyncio.wait_for(sess.sender.done.wait(), timeout=20)
-    except asyncio.TimeoutError:
-        pass
-    sess.sender.done.set()
-    for t in sess.sender.tasks:
-        t.cancel()
+    await sess.reap()
     registry.pop(sid, None)
 
 async def on_payload_browser(p):
@@ -272,12 +297,10 @@ async def ensure_device_session(sid):
     if sid in device_sessions:
         return device_sessions[sid]
     gost_ws = await ws_connect(args.gost_url, max_size=None)
-    async def _send(data):
-        await gost_ws.send(data)
     async def _close():
         try: await gost_ws.close()
         except Exception: pass
-    sess = Session(sid, _send, _close)
+    sess = Session(sid, gost_ws.send, _close)
     device_sessions[sid] = sess
     print(f"[device] session {sid[:8]} gost connected", flush=True)
 
