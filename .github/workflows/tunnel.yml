@@ -1,0 +1,103 @@
+name: tunnel
+
+# Long-running relay "device" on a GitHub-hosted runner (README 6.4/6.5).
+# The job runs GOST server + relay-shim (device role) and joins the same
+# Supabase Realtime room as the sandbox browser shim. GitHub-hosted jobs are
+# capped at 360 minutes: near the end of each run the job dispatches the
+# next run (via the workflow token), stops its local device to avoid two
+# devices answering the same session, and exits. The concurrency group
+# serialises runs so two devices never overlap for long.
+on:
+  workflow_dispatch:
+    inputs:
+      hold_seconds:
+        description: "Seconds to hold this run before dispatching the next one (max ~20700)"
+        required: false
+        default: "20700"
+        type: string
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: tunnel-device
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install deps and GOST
+        run: |
+          python3 -m pip install --quiet websockets
+          curl -sSL --retry 3 https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_linux_amd64.tar.gz | tar xz
+          ./gost -V
+          python3 --version
+
+      - name: Start GOST server + relay shim (device)
+        env:
+          SUPABASE_REF: ${{ secrets.SUPABASE_REF }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          ROOM_SECRET: ${{ secrets.ROOM_SECRET }}
+          GOST_PASS: ${{ secrets.GOST_PASS }}
+        run: |
+          set -e
+          ./gost -L "ws://daytona:${GOST_PASS}@:8080" > gost.log 2>&1 &
+          echo $! > gost.pid
+          python3 scripts/relay-shim.py --role device --ref "$SUPABASE_REF" \
+            --apikey "$SUPABASE_ANON_KEY" --room "$ROOM_SECRET" \
+            --gost-url ws://127.0.0.1:8080/ws > shim.log 2>&1 &
+          echo $! > shim.pid
+          sleep 8
+          echo "--- gost.log ---"; cat gost.log
+          echo "--- shim.log ---"; cat shim.log
+
+      - name: Hold, health-check, and self-renew
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          GOST_PASS: ${{ secrets.GOST_PASS }}
+          SUPABASE_REF: ${{ secrets.SUPABASE_REF }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          ROOM_SECRET: ${{ secrets.ROOM_SECRET }}
+          HOLD_SECONDS: ${{ inputs.hold_seconds || '20700' }}
+        run: |
+          set -u
+          start=$(date +%s)
+          while true; do
+            now=$(date +%s)
+            elapsed=$((now - start))
+            if ! kill -0 "$(cat gost.pid)" 2>/dev/null; then
+              echo "gost died, restarting"
+              ./gost -L "ws://daytona:${GOST_PASS}@:8080" >> gost.log 2>&1 &
+              echo $! > gost.pid
+            fi
+            if ! kill -0 "$(cat shim.pid)" 2>/dev/null; then
+              echo "shim died, restarting"
+              python3 scripts/relay-shim.py --role device --ref "${SUPABASE_REF:-}" \
+                --apikey "${SUPABASE_ANON_KEY:-}" --room "${ROOM_SECRET:-}" \
+                --gost-url ws://127.0.0.1:8080/ws >> shim.log 2>&1 &
+              echo $! > shim.pid
+            fi
+            echo "[$(date -u +%H:%M:%S)] elapsed=${elapsed}s hold=${HOLD_SECONDS}s"
+            if [ "$elapsed" -ge "$HOLD_SECONDS" ]; then
+              break
+            fi
+            sleep 60
+          done
+          echo "dispatching next run (hold=${HOLD_SECONDS})..."
+          code=$(curl -s -o /tmp/dispatch.out -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${REPO}/actions/workflows/tunnel.yml/dispatches" \
+            -d "{\"ref\":\"main\",\"inputs\":{\"hold_seconds\":\"${HOLD_SECONDS}\"}}")
+          echo "dispatch http=$code"
+          cat /tmp/dispatch.out
+          echo "stopping local device to avoid overlap with next run"
+          kill "$(cat shim.pid)" "$(cat gost.pid)" 2>/dev/null || true
+          sleep 30
+          echo "exiting to hand over to next run"
