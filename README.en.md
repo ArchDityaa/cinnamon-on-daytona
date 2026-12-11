@@ -290,7 +290,10 @@ gsettings set org.cinnamon.desktop.session idle-delay 0
 Conclusion: the only thing that gets through is **genuine TLS on port 443 with an
 allowlisted SNI** to a server that actually runs a tunnel behind it. The one
 free hosting platform whose app domains pass the filter in this sandbox is
-**Railway** (`*.up.railway.app`).
+**Railway** (`*.up.railway.app`). Later measurements: `*.herokuapp.com` also
+passes at the TLS layer (not yet tested end-to-end for GOST), and
+`*.supabase.co` passes — the latter is used as a relay in section 6.4, not as
+a GOST server directly.
 
 ### 6.2 Server: GOST on Railway (WebSocket listener)
 
@@ -341,7 +344,119 @@ profile (`network.proxy.type=1`, `http/ssl → 127.0.0.1:18081`) in
 Firefox must be reopened after the proxy is installed/removed.
 
 > Cost note: Railway requires a card for its trial. If the credit runs out the
-> tunnel dies — diagnose with `proxy.sh status`.
+> tunnel dies — diagnose with `proxy.sh status`. Seen in the field: the
+> domain starts answering `404 Application not found` with
+> `x-railway-fallback: true` once trial credit is exhausted. A no-paid-service
+> alternative is in 6.4.
+
+### 6.4 Free alternative: GOST server on Termux via a Supabase Realtime relay
+
+Motivation: a Railway trial can die any time its credit runs out. The
+alternative runs the GOST server on **your own phone via Termux** — free, and
+the sandbox never dials the phone at all. The direction is reversed:
+**Termux connects outbound first** to a relay, then the sandbox connects to
+the same relay. No leg ever dials a foreign domain from the sandbox, so the
+SNI filter is never in play.
+
+Why this shape — measured from the sandbox (curl exit 35 = reset by the
+filter; exit 6 = not resolvable):
+
+| Candidate | Result from sandbox |
+|---|---|
+| Cloudflare Tunnel (`*.trycloudflare.com`), ngrok (`*.ngrok-free.app`), bore, zrok, localtunnel, DDNS (duckdns/no-ip) | ❌ all reset |
+| `*.workers.dev`, `*.pages.dev`, `*.netlify.app`, `*.onrender.com`, `*.vercel.app`, `*.github.io` | ❌ reset |
+| `*.herokuapp.com` | ✅ passes TLS (not yet tested end-to-end) |
+| `*.supabase.co` (including real project subdomains) | ✅ **passes** — used as the relay here |
+| Daytona public preview ports | ❌ not present in the dashboard used; SDK preview links are auth-bound |
+
+Architecture:
+
+```
+Firefox (sandbox) ─► local GOST client :18081
+  └─► ws://USER:PASS@127.0.0.1:18091/ws          (GOST client → sandbox shim)
+       └─► Supabase Realtime broadcast           (both shims connect outbound to
+            wss://<ref>.supabase.co/realtime      <ref>.supabase.co, one topic
+            /v1/websocket, one topic per room)   per room, 8 KB base64 chunks)
+       └─► Termux shim ─► GOST server ws://127.0.0.1:8080/ws (on Termux)
+            └─► internet via the phone's network (unfiltered)
+```
+
+Both sides run the same script, [`scripts/relay-shim.py`](scripts/relay-shim.py),
+with different roles. Each GOST connection from the sandbox becomes one
+*session* (uuid); every data chunk is tagged with session + direction
+(`browser`/`device`), and the Termux side opens one fresh websocket to its
+local GOST server per session.
+
+> Why not pair the two websockets inside an Edge Function? Tested directly:
+> browser and device connections can land on **different Edge Runtime
+> isolates**, so in-memory pairing in an Edge Function never meets (browser
+> messages buffer forever, the device never receives them). Realtime
+> broadcast has no isolate problem — both sides share one persistent channel.
+
+**On Termux:**
+
+```bash
+pkg install -y python
+pip install websockets
+termux-wake-lock    # + disable Battery Optimization for Termux in Settings,
+                    # + keep the app foregrounded while plugged in
+
+# GOST server (use amd64 instead of arm64 on x86_64 devices)
+curl -sSL https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_linux_arm64.tar.gz | tar xz
+cp gost-server.yaml.example gost-server.yaml   # fill in your own USER/PASSWORD
+./gost -C gost-server.yaml &
+
+# Device shim — copy scripts/relay-shim.py to Termux, then:
+python3 shim2.py --role device --ref <PROJECT_REF> \
+  --apikey <ANON_OR_PUBLISHABLE_KEY> --room <ROOM_SECRET> \
+  --gost-url ws://127.0.0.1:8080/ws
+```
+
+Success looks like: `[rt] connected + joined relay-<room>`.
+
+**On the sandbox** (needs `python3` + `pip install websockets` on the host,
+plus the GOST binary the installer already placed):
+
+```bash
+setsid ~/relay/venv/bin/python ~/relay-shim.py --role browser \
+  --ref <PROJECT_REF> --apikey <ANON_OR_PUBLISHABLE_KEY> \
+  --room <ROOM_SECRET> --port 18091 > ~/relay/browser-shim.log 2>&1 &
+setsid ~/relay/gost -L http://127.0.0.1:18081 \
+  -F ws://USER:PASSWORD@127.0.0.1:18091/ws > ~/relay/gost-front.log 2>&1 &
+```
+
+Firefox keeps using the same local proxy `127.0.0.1:18081` as in 6.3
+(policy + prefs written the same way; close Firefox before writing prefs,
+reopen after). Verify: `example.com` and `google.com` return HTTP 200 via
+this tunnel while being reset when dialed directly from the sandbox.
+
+**Traps proven in the field (Termux):**
+
+- **DNS must be explicit.** The stock GOST binary tries resolver
+  `[::1]:53`, which does not exist on Android → every dial fails with
+  `lookup <host> on [::1]:53: connection refused` and the client gets
+  `503`. GOST on Termux must therefore run from a config with an explicit
+  resolver (`scripts/gost-server.yaml.example`: UDP 1.1.1.1 + Cloudflare
+  DoH + 8.8.8.8), not from a bare `-L` flag.
+- **The GOST websocket path is `/ws`.** Clients connecting to `/` are
+  rejected with `404` — the shim's `--gost-url` must end in `/ws`.
+  Conversely, **GOST auth is not sent in HTTP headers at all** — it rides
+  inside the first websocket message from the GOST client, so the shim
+  just forwards messages verbatim; credentials only need to exist in the
+  sandbox GOST client's `-F` URL and in the Termux server config.
+- **The Realtime join `access_token` must not be empty** — the server
+  replies `MalformedJWT`. Set it to the same anon/publishable key as the
+  `apikey` parameter (already correct in `relay-shim.py`).
+- **Android freezes background processes.** Without `termux-wake-lock`,
+  a foregrounded session, and Battery Optimization disabled, the shim can
+  be silently frozen when you switch apps.
+
+Cost/limits: Supabase's free tier (projects can pause after inactivity —
+revisit to unpause; the anon/publishable key is designed for public
+clients, but the `room secret` is your own credential — generate it
+randomly per installation and never commit it). Tunnel reliability depends
+entirely on the phone staying online: battery, signal, and Termux not
+being killed by the OS.
 
 ## 7. Troubleshooting
 
@@ -355,6 +470,9 @@ Firefox must be reopened after the proxy is installed/removed.
 | dpkg failures in exim4/dictionaries-common during install | `/dev/null` is a regular file in the chroot | Bind device files (3.2), then `dpkg --configure -a` |
 | Firefox `PR_CONNECT_RESET_ERROR` | Proxy not in profile prefs / tunnel down | `proxy.sh start`, verify prefs written, reopen Firefox |
 | Railway domain answers 502 `x-railway-fallback` | App crashing / port mismatch | Fixed port `8080` in start command + same target port on the domain |
+| Termux tunnel answers 503, log `lookup <host> on [::1]:53: connection refused` | GOST on Termux has no DNS resolver | Run GOST from a config with an explicit resolver (`-C gost-server.yaml`, section 6.4) |
+| Termux shim receives no sessions / silently frozen | Android froze Termux in the background | `termux-wake-lock`, keep Termux foregrounded, disable Battery Optimization, plugged in |
+| Shim: `join reply MalformedJWT` | Empty Realtime join `access_token` | Set `access_token` = anon/publishable key (already correct in `scripts/relay-shim.py`) |
 | Lock screen asks for a password | Screensaver locked, user has no password | Set the `daytona` password + disable lock (section 5) |
 | `start.sh` exits with code 2 | Host already running | Normal — use `restart.sh` for a full cycle |
 
@@ -366,6 +484,9 @@ Never commit or share:
 - CRD config contents (`host#*.json`, `/etc/chrome-remote-desktop/host.json`) —
   they contain the host token and private key,
 - `/mnt/bigdisk/proxy.env` (Railway proxy credentials),
+- the Termux relay room secret + anon/publishable key (section 6.4) — the
+  room secret is your relay channel's only auth; don't share the anon key
+  either even though it is publishable by design,
 - the `daytona` password, `gh` tokens, and `logs/backup-config-*` files.
 
 This repository intentionally contains only documentation and the validated
@@ -384,7 +505,8 @@ cinnamon-on-daytona/
 ├── LICENSE            # MIT license
 ├── assets/            # real screenshots from the documented machine
 └── scripts/           # start.sh, stop.sh, restart.sh, proxy.sh,
-                       # chroot-run.sh, pair-crd.sh, run-crd.sh
+                       # chroot-run.sh, pair-crd.sh, run-crd.sh,
+                       # relay-shim.py, gost-server.yaml.example (6.4)
 ```
 
 On the machine (runtime, **not** part of the repository):

@@ -1,0 +1,30 @@
+# GOST server config for Termux (see README 6.4).
+# Copy to gost-server.yaml on the device and replace USER / PASSWORD.
+# The resolver block is REQUIRED on Termux: Go's default resolver tries
+# [::1]:53, which does not exist on Android ("lookup <host> on [::1]:53:
+# connection refused"), so every dial would fail with HTTP 503.
+services:
+- name: service-0
+  addr: ":8080"
+  resolver: resolver-0
+  handler:
+    type: auto
+    auth:
+      username: USER
+      password: PASSWORD
+  listener:
+    type: ws
+
+resolvers:
+- name: resolver-0
+  nameservers:
+  - addr: udp://1.1.1.1:53
+    prefer: ipv4
+    timeout: 3s
+  - addr: https://1.0.0.1/dns-query
+    hostname: cloudflare-dns.com
+    prefer: ipv4
+    timeout: 3s
+  - addr: udp://8.8.8.8:53
+    prefer: ipv4
+    timeout: 3s

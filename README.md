@@ -308,7 +308,10 @@ gsettings set org.cinnamon.desktop.session idle-delay 0
 Kesimpulan: satu-satunya pola yang tembus adalah **TLS asli di port 443 dengan
 SNI yang diizinkan**, menuju server yang memang menjalankan tunnel di baliknya.
 Platform yang domain aplikasinya terbukti lolos dari sandbox ini adalah
-**Railway** (`*.up.railway.app`).
+**Railway** (`*.up.railway.app`). Hasil pengukuran lanjutan: `*.herokuapp.com`
+juga lolos di layer TLS (belum diuji end-to-end untuk GOST), dan
+`*.supabase.co` lolos — yang terakhir dipakai sebagai relay di bagian 6.4,
+bukan sebagai server GOST langsung.
 
 ### 6.2 Server: GOST di Railway (listener WebSocket)
 
@@ -358,7 +361,119 @@ melakukan keduanya otomatis (policy + prefs), dan mencabutnya lagi saat `stop`.
 Firefox harus ditutup-buka setiap proxy dipasang/dicabut.
 
 > Biaya: Railway memerlukan kartu untuk trial-nya. Kalau kredit habis, tunnel
-> ikut mati — diagnosa dengan `proxy.sh status`.
+> ikut mati — diagnosa dengan `proxy.sh status`. Kasus nyata di lapangan:
+> domain membalas `404 Application not found` + `x-railway-fallback: true`
+> saat kredit trial habis. Alternatif tanpa layanan berbayar ada di 6.4.
+
+### 6.4 Alternatif gratis: server GOST di Termux via relay Supabase Realtime
+
+Motivasi: trial Railway bisa mati kapan saja saat kredit habis. Alternatifnya
+menjalankan server GOST di **HP sendiri lewat Termux** — gratis, dan tidak
+perlu sandbox men-dial HP itu sama sekali. Kuncinya dibalik: **Termux yang
+menghubungi keluar duluan** ke relay, lalu sandbox menghubungi relay yang
+sama. Sandbox tidak pernah men-dial domain asing, jadi filter SNI tidak
+terkena di leg mana pun.
+
+Kenapa bentuknya begini — hasil pengukuran dari sandbox (curl exit 35 =
+di-reset filter; exit 6 = tidak ter-resolve):
+
+| Kandidat | Hasil dari sandbox |
+|---|---|
+| Cloudflare Tunnel (`*.trycloudflare.com`), ngrok (`*.ngrok-free.app`), bore, zrok, localtunnel, DDNS (duckdns/no-ip) | ❌ semua di-reset |
+| `*.workers.dev`, `*.pages.dev`, `*.netlify.app`, `*.onrender.com`, `*.vercel.app`, `*.github.io` | ❌ di-reset |
+| `*.herokuapp.com` | ✅ lolos TLS (belum diuji end-to-end) |
+| `*.supabase.co` (termasuk subdomain project asli) | ✅ **lolos** — dipakai sebagai relay di sini |
+| Preview port publik Daytona | ❌ tidak tersedia di dashboard yang dipakai; preview link SDK terikat auth |
+
+Arsitektur:
+
+```
+Firefox (sandbox) ─► GOST client lokal :18081
+  └─► ws://USER:PASS@127.0.0.1:18091/ws        (GOST client → shim sandbox)
+       └─► Supabase Realtime broadcast         (kedua shim connect keluar ke
+            wss://<ref>.supabase.co/realtime    <ref>.supabase.co, 1 channel
+            /v1/websocket, 1 topic per room)   per room, chunk base64 8 KB)
+       └─► shim Termux ─► GOST server ws://127.0.0.1:8080/ws (di Termux)
+            └─► internet lewat jaringan HP (bebas filter)
+```
+
+Kedua sisi memakai skrip yang sama, [`scripts/relay-shim.py`](scripts/relay-shim.py),
+dengan peran berbeda. Setiap koneksi GOST dari sandbox menjadi satu *session*
+(uuid); setiap chunk data diberi tag session + arah (`browser`/`device`), dan
+sisi Termux membuka satu koneksi websocket baru ke GOST lokalnya per session.
+
+> Kenapa bukan Edge Function sebagai relay pairing? Diuji langsung:
+> koneksi browser dan device bisa mendarat di **isolate Edge Runtime yang
+> berbeda**, sehingga pairing in-memory di Edge Function tidak pernah
+> bertemu (browser ter-buffer, device tidak pernah menerima). Realtime
+> broadcast tidak bergantung isolate — semua pesan lewat satu channel
+> persisten yang sama di kedua sisi.
+
+**Langkah di Termux:**
+
+```bash
+pkg install -y python
+pip install websockets
+termux-wake-lock    # + matikan battery optimization untuk Termux di Settings,
+                    # + biarkan aplikasi terbuka sambil tercolok charger
+
+# GOST server (ganti arm64 -> amd64 bila device x86_64)
+curl -sSL https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_linux_arm64.tar.gz | tar xz
+cp gost-server.yaml.example gost-server.yaml   # isi USER/PASSWORD sendiri
+./gost -C gost-server.yaml &
+
+# Shim device — salin scripts/relay-shim.py ke Termux, lalu:
+python3 shim2.py --role device --ref <PROJECT_REF> \
+  --apikey <ANON_OR_PUBLISHABLE_KEY> --room <ROOM_SECRET> \
+  --gost-url ws://127.0.0.1:8080/ws
+```
+
+Log sukses: `[rt] connected + joined relay-<room>`.
+
+**Langkah di sandbox** (butuh `python3` + `pip install websockets` di host
+sandbox, dan binary GOST yang sudah dipasang installer):
+
+```bash
+setsid ~/relay/venv/bin/python ~/relay-shim.py --role browser \
+  --ref <PROJECT_REF> --apikey <ANON_OR_PUBLISHABLE_KEY> \
+  --room <ROOM_SECRET> --port 18091 > ~/relay/browser-shim.log 2>&1 &
+setsid ~/relay/gost -L http://127.0.0.1:18081 \
+  -F ws://USER:PASSWORD@127.0.0.1:18091/ws > ~/relay/gost-front.log 2>&1 &
+```
+
+Firefox tetap memakai proxy lokal `127.0.0.1:18081` yang sama seperti 6.3
+(policy + prefs ditulis dengan cara yang sama; tutup Firefox sebelum
+menulis prefs, buka lagi sesudahnya). Verifikasi: `example.com` dan
+`google.com` membalas HTTP 200 via tunnel ini, padahal dari sandbox langsung
+keduanya di-reset.
+
+**Jebakan yang terbukti di lapangan (Termux):**
+
+- **DNS wajib eksplisit.** Binary GOST bawaan mencoba resolver `[::1]:53`
+  yang tidak ada di Android → semua dial gagal
+  `lookup <host> on [::1]:53: connection refused` dan client menerima
+  `503`. Karena itu GOST di Termux **harus** dijalankan dari config dengan
+  resolver eksplisit (`scripts/gost-server.yaml.example`: UDP 1.1.1.1 +
+  DoH Cloudflare + 8.8.8.8), bukan `-L` polos.
+- **Path websocket GOST adalah `/ws`.** Client yang connect ke `/`
+  ditolak `404`. `--gost-url` shim Termux harus berakhiran `/ws`.
+  Sebaliknya **auth GOST tidak dikirim lewat header** HTTP sama sekali —
+  ia dibawa di pesan websocket pertama oleh GOST client, jadi shim cukup
+  meneruskan pesan apa adanya; kredensial hanya perlu ada di URL `-F`
+  GOST client di sandbox dan di config server Termux.
+- **`access_token` join Realtime tidak boleh kosong** — server membalas
+  `MalformedJWT`. Isi dengan anon/publishable key yang sama dengan
+  parameter `apikey` (sudah benar di `relay-shim.py`).
+- **Android membekukan proses background.** Tanpa `termux-wake-lock`,
+  foreground yang persisten, dan Battery Optimization dimatikan, shim
+  bisa dibekukan diam-diam saat aplikasi lain dibuka.
+
+Catatan biaya/limit: Supabase free tier (project bisa pause setelah
+inaktivitas — kunjungi lagi untuk unpause; anon/publishable key memang
+dirancang untuk client publik, tapi `room secret` adalah kredensialmu
+sendiri — generate acak per instalasi, jangan commit). Keandalan tunnel
+sepenuhnya bergantung HP tetap online: baterai, sinyal, dan Termux tidak
+dibunuh OS.
 
 ## 7. Troubleshooting
 
@@ -372,6 +487,9 @@ Firefox harus ditutup-buka setiap proxy dipasang/dicabut.
 | dpkg gagal di exim4/dictionaries-common | `/dev/null` file biasa di chroot | Bind device files (3.2), lalu `dpkg --configure -a` |
 | Firefox `PR_CONNECT_RESET_ERROR` | Proxy belum terpasang di profil / tunnel mati | `proxy.sh start`, pastikan prefs tertulis, buka ulang Firefox |
 | Domain Railway balas 502 `x-railway-fallback` | App crash / port tidak cocok | Port tetap `8080` di start command + target port domain sama |
+| Tunnel Termux balas 503, log `lookup <host> on [::1]:53: connection refused` | GOST di Termux tidak punya resolver DNS | Jalankan GOST dengan config resolver eksplisit (`-C gost-server.yaml`, bagian 6.4) |
+| Shim Termux tidak menerima session / diam membeku | Android membekukan Termux di background | `termux-wake-lock`, Termux tetap foreground, matikan Battery Optimization, colok charger |
+| Shim: `join reply MalformedJWT` | `access_token` join Realtime kosong | Isi `access_token` = anon/publishable key (sudah benar di `scripts/relay-shim.py`) |
 | Terkunci layar login | Screensaver aktif & user tanpa password | Set password `daytona` + matikan lock (bagian 5) |
 | `start.sh` exit 2 | Host memang sudah jalan | Normal — pakai `restart.sh` bila ingin siklus ulang |
 
@@ -383,6 +501,9 @@ Jangan pernah commit / bagikan:
 - isi config CRD (`host#*.json`, `/etc/chrome-remote-desktop/host.json`) —
   berisi token & private key host,
 - `/mnt/bigdisk/proxy.env` (kredensial proxy Railway),
+- room secret + anon/publishable key relay Termux (bagian 6.4) — room secret
+  adalah satu-satunya auth channel relay-mu; anon key sebaiknya juga tidak
+  dibagikan walau memang publishable,
 - password user `daytona`, token `gh`, dan file `logs/backup-config-*`.
 
 Repo ini sengaja hanya berisi dokumentasi + skrip tervalidasi dengan semua
@@ -401,7 +522,8 @@ cinnamon-on-daytona/
 ├── LICENSE            # lisensi MIT
 ├── assets/            # screenshot asli dari mesin yang didokumentasikan
 └── scripts/           # start.sh, stop.sh, restart.sh, proxy.sh,
-                       # chroot-run.sh, pair-crd.sh, run-crd.sh
+                       # chroot-run.sh, pair-crd.sh, run-crd.sh,
+                       # relay-shim.py, gost-server.yaml.example (6.4)
 ```
 
 Di mesin (runtime, **tidak** termasuk di repo):
